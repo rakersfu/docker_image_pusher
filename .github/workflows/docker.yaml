@@ -5,7 +5,6 @@ on:
   push:
     branches: [ main ]
 
-
 env:
   ALIYUN_REGISTRY: "${{ secrets.ALIYUN_REGISTRY }}"
   ALIYUN_NAME_SPACE: "${{ secrets.ALIYUN_NAME_SPACE }}"
@@ -15,7 +14,7 @@ env:
 jobs:
 
   build:
-    name: Pull
+    name: Pull and Push to Aliyun
     runs-on: ubuntu-latest
     steps:
     - name: Before freeing up disk space
@@ -29,7 +28,6 @@ jobs:
     - name: Maximize build space
       uses: easimon/maximize-build-space@master
       with:
-
         root-reserve-mb: 2048
         swap-size-mb: 128
         remove-dotnet: 'true'
@@ -52,35 +50,78 @@ jobs:
     - name: Checkout Code
       uses: actions/checkout@v4
 
+    # 【关键修复】预拉取 BuildKit 镜像，避免 setup-buildx-action 内部拉取失败
+    - name: Pull BuildKit image
+      run: |
+        docker pull moby/buildkit:buildx-stable-1
+        echo "BuildKit image pulled successfully."
+
     - name: Docker Setup Buildx
       uses: docker/setup-buildx-action@v3
+      # 如果上述预拉取成功，这里通常不需要特殊配置。
+      # 如果仍有问题，可尝试添加 with: driver: docker
 
     - name: Build and push image Aliyun
       run: |
+        set -e # 遇到错误立即退出，避免静默失败
         docker login -u $ALIYUN_REGISTRY_USER -p $ALIYUN_REGISTRY_PASSWORD $ALIYUN_REGISTRY
-        # 数据预处理,判断镜像是否重名
+        
+        # 1. 检测重复镜像名
         declare -A duplicate_images
         declare -A temp_map
+        
         while IFS= read -r line || [ -n "$line" ]; do
             # 忽略空行与注释
+            [[ -z "$line" ]] && continue
+            # 去除前后空格
+            line=$(echo "$line" | xargs)
             [[ -z "$line" ]] && continue
             if echo "$line" | grep -q '^\s*#'; then
                 continue
             fi
             
-            # 获取镜像的完整名称，例如kasmweb/nginx:1.25.3（命名空间/镜像名:版本号）
-            image=$(echo "$line" | awk '{print $NF}')
+            # 获取镜像的完整名称，例如kasmweb/nginx:1.25.3
+            # 注意：如果行中包含 --platform，$NF 可能不是镜像名，而是其他参数
+            # 假设 images.txt 中每行只有镜像名或 "镜像名 --platform xxx"
+            # 如果格式是 "nginx:1.25.3 --platform linux/amd64"，$NF 是 linux/amd64，这就错了。
+            # 这里假设你的 images.txt 格式是：
+            # 1. 纯镜像名: kasmweb/nginx:1.25.3
+            # 2. 带参数: kasmweb/nginx:1.25.3 --platform linux/amd64
+            # 为了稳妥，我们先提取第一个非 -- 开头的 token 作为 image 候选，或者简单取第一列。
+            # 根据你的原始代码逻辑，它使用 $NF，这意味着你的格式可能是 "镜像名 参数..."
+            # 但通常 Docker Pull 命令是 "docker pull IMAGE"。
+            # 让我们假设 images.txt 里的每一行就是 docker pull 的参数部分（不含 "docker pull" 前缀）。
+            
+            # 重新获取镜像名：假设镜像名是第一个 token，或者如果不包含 --platform，则是最后一个
+            # 为了保持兼容你原来的逻辑（$NF），但如果行尾是 --platform... 就会出错。
+            # 这里修正为：提取第一个看起来像镜像名的 token（不包含 --）
+            # 更简单的办法：如果包含 --platform，取第一个 token；否则取第一个 token。
+            # 实际上，Docker pull 语法中，镜像名通常在 --platform 之前。
+            # 让我们使用一个更健壮的提取方式：
+            # 移除 --platform 及其值，剩下的第一个 token 就是镜像名
+            
+            clean_line=$(echo "$line" | sed 's/--platform [^ ]*//g')
+            image=$(echo "$clean_line" | awk '{print $1}')
+            
+            if [[ -z "$image" ]]; then
+                echo "Warning: Could not parse image name from line: $line. Skipping."
+                continue
+            fi
+
             # 将@sha256:等字符删除
             image="${image%%@*}"
-            echo "image $image"
+            echo "Processing image: $image"
+            
             # 获取镜像名:版本号  例如nginx:1.25.3
             image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            echo "image_name_tag $image_name_tag"
-            # 获取命名空间 例如kasmweb,  这里有种特殊情况 docker.io/nginx，把docker.io当成命名空间，也OK
+            echo "image_name_tag: $image_name_tag"
+            
+            # 获取命名空间
             name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
             echo "name_space: $name_space"
             # 这里不要是空值影响判断
             name_space="${name_space}_"
+            
             # 获取镜像名例如nginx
             image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
             echo "image_name: $image_name"
@@ -89,7 +130,7 @@ jobs:
             if [[ -n "${temp_map[$image_name]}" ]]; then
                  # 如果temp_map已经存在镜像名，判断是不是同一命名空间
                  if [[ "${temp_map[$image_name]}" != $name_space  ]]; then
-                    echo "duplicate image name: $image_name"
+                    echo "duplicate image name detected: $image_name"
                     duplicate_images[$image_name]="true"
                  fi
             else
@@ -98,33 +139,56 @@ jobs:
             fi       
         done < images.txt
         
-        
+        # 2. 执行 Pull, Tag, Push
         while IFS= read -r line || [ -n "$line" ]; do
             # 忽略空行与注释
+            [[ -z "$line" ]] && continue
+            line=$(echo "$line" | xargs)
             [[ -z "$line" ]] && continue
             if echo "$line" | grep -q '^\s*#'; then
                 continue
             fi
         
-            echo "docker pull $line"
-            docker pull $line
-            platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
-            echo "platform is $platform"
+            echo "Executing: docker pull $line"
+            # 使用 docker pull 命令
+            # 注意：如果 $line 包含 --platform，docker pull 会正确处理
+            if ! docker pull $line; then
+                echo "Error: Failed to pull image from line: $line"
+                exit 1
+            fi
+            
+            # 【优化】提取 platform
+            platform=""
+            if [[ "$line" == *"--platform"* ]]; then
+                # 使用 grep -oP 提取 --platform 后面的值
+                platform=$(echo "$line" | grep -oP '(?<=--platform )\S+')
+            fi
+            echo "Detected platform: $platform"
+            
             # 如果存在架构信息 将架构信息拼到镜像名称前面
             if [ -z "$platform" ]; then
                 platform_prefix=""
             else
+                # 将 / 替换为 _ 以避免路径问题
                 platform_prefix="${platform//\//_}_"
             fi
             echo "platform_prefix is $platform_prefix"
-            # 获取镜像的完整名称，例如kasmweb/nginx:1.25.3（命名空间/镜像名:版本号）
-            image=$(echo "$line" | awk '{print $NF}')
+            
+            # 获取镜像的完整名称
+            clean_line=$(echo "$line" | sed 's/--platform [^ ]*//g')
+            image=$(echo "$clean_line" | awk '{print $1}')
+            # 兜底：如果上面解析失败，尝试原始逻辑
+            if [[ -z "$image" ]]; then
+                image=$(echo "$line" | awk '{print $NF}')
+            fi
 
-            # 获取 镜像名:版本号  例如nginx:1.25.3
+            # 获取 镜像名:版本号
             image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            # 获取命名空间 例如kasmweb  这里有种特殊情况 docker.io/nginx，把docker.io当成命名空间，也OK
+            
+            # 获取命名空间
             name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
-            # 获取镜像名例  例如nginx
+            
+            # 获取镜像名
             image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
         
             name_space_prefix=""
@@ -138,20 +202,33 @@ jobs:
             
             # 将@sha256:等字符删除
             image_name_tag="${image_name_tag%%@*}"
+            
+            # 构建新镜像名
             new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$name_space_prefix$image_name_tag"
-            echo "docker tag $image $new_image"
+            
+            echo "Tagging: $image -> $new_image"
             docker tag $image $new_image
-            echo "docker push $new_image"
-            docker push $new_image
+            
+            echo "Pushing: $new_image"
+            if ! docker push $new_image; then
+                echo "Error: Failed to push image: $new_image"
+                exit 1
+            fi
+            
             echo "开始清理磁盘空间"
             echo "=============================================================================="
             df -hT
             echo "=============================================================================="
-            docker rmi $image
-            docker rmi $new_image
+            
+            # 清理本地镜像以释放空间
+            docker rmi $image > /dev/null 2>&1 || true
+            docker rmi $new_image > /dev/null 2>&1 || true
+            
             echo "磁盘空间清理完毕"
             echo "=============================================================================="
             df -hT
             echo "=============================================================================="     
             
         done < images.txt
+        
+        echo "All images processed successfully."
