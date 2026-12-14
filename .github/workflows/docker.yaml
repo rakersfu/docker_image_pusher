@@ -111,7 +111,7 @@ jobs:
                 continue
             fi
 
-            clean_line=$(echo "$line" | sed 's/--platform [^ ]*//g')
+            clean_line=$(echo "$line" | sed -E 's/--platform(=|[[:space:]])[^[:space:]]+//g')
             image=$(echo "$clean_line" | awk '{print $1}')
 
             if [[ -z "$image" ]]; then
@@ -159,17 +159,28 @@ jobs:
                 docker system prune -af --volumes || true
             fi
 
-            echo "Executing: docker pull $line"
-            if ! docker pull $line; then
+            normalized_line=$(echo "$line" | sed -E 's/--platform=([^[:space:]]+)/--platform \1/g')
+            platform=""
+            if [[ "$normalized_line" =~ --platform[[:space:]]+([^[:space:]]+) ]]; then
+                platform="${BASH_REMATCH[1]}"
+            fi
+
+            clean_line=$(echo "$normalized_line" | sed 's/--platform [^ ]*//g')
+            image=$(echo "$clean_line" | awk '{print $1}')
+            if [[ -z "$image" ]]; then
+                echo "Error: Could not parse image name from line: $line"
+                exit 1
+            fi
+
+            # Default to the hosted Ubuntu runner's architecture unless a platform is specified.
+            push_platform="${platform:-linux/amd64}"
+            echo "Executing: docker pull --platform $push_platform $image"
+            if ! docker pull --platform "$push_platform" "$image"; then
                 echo "Error: Failed to pull image from line: $line"
                 exit 1
             fi
 
-            platform=""
-            if [[ "$line" == *"--platform"* ]]; then
-                platform=$(echo "$line" | grep -oP '(?<=--platform )\S+')
-            fi
-            echo "Detected platform: $platform"
+            echo "Detected platform: $push_platform"
 
             if [ -z "$platform" ]; then
                 platform_prefix=""
@@ -177,12 +188,6 @@ jobs:
                 platform_prefix="${platform//\//_}_"
             fi
             echo "platform_prefix is $platform_prefix"
-
-            clean_line=$(echo "$line" | sed 's/--platform [^ ]*//g')
-            image=$(echo "$clean_line" | awk '{print $1}')
-            if [[ -z "$image" ]]; then
-                image=$(echo "$line" | awk '{print $NF}')
-            fi
 
             image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
 
@@ -204,8 +209,8 @@ jobs:
             echo "Tagging: $image -> $new_image"
             docker tag "$image" "$new_image"
 
-            echo "Pushing: $new_image"
-            if ! docker push "$new_image"; then
+            echo "Pushing platform $push_platform: $new_image"
+            if ! docker push --platform "$push_platform" "$new_image"; then
                 echo "Error: Failed to push image: $new_image"
                 exit 1
             fi
