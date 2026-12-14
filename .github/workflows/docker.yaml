@@ -204,8 +204,11 @@ jobs:
             echo "Tagging: $image -> $new_image"
             docker tag "$image" "$new_image"
 
-            echo "Pushing: $new_image"
-            if ! docker push "$new_image"; then
+            # Push only the pulled platform's image manifest. Some registries
+            # reject OCI index attestations containing application/vnd.oci.empty.v1+json.
+            push_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$new_image")
+            echo "Pushing: $new_image ($push_platform)"
+            if ! docker image push --platform "$push_platform" "$new_image"; then
                 echo "Error: Failed to push image: $new_image"
                 exit 1
             fi
