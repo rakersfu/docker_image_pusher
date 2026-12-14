@@ -41,7 +41,7 @@ ALIYUN_NAME_SPACE,ALIYUN_REGISTRY_USER，ALIYUN_REGISTRY_PASSWORD，ALIYUN_REGIS
 ### 添加镜像
 打开images.txt文件，添加你想要的镜像 
 可以加tag，也可以不用(默认latest)<br>
-可添加 --platform=xxxxx 的参数指定镜像架构<br>
+可添加 `--platform=linux/arm64` 或 `--platform linux/arm64` 指定镜像架构；未指定时默认转存 `linux/amd64`。转存时仅推送所选平台的镜像清单，以兼容不支持 OCI artifact 清单的目标仓库。<br>
 可使用 k8s.gcr.io/kube-state-metrics/kube-state-metrics 格式指定私库<br>
 可使用 #开头作为注释<br>
 ![](doc/images.png)
