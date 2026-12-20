@@ -1,4 +1,4 @@
-name: push_to_aliyun
+name: push_to_aliyun_old
 
 on:
   workflow_dispatch:
