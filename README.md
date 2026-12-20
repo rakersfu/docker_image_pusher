@@ -1,383 +1,421 @@
 # docker_image_pusher
 
-把一批上游镜像（Docker Hub / ghcr.io / quay.io …）同步到阿里云镜像仓库（ACR）。
+把一批上游镜像拉下来、重新打 tag、推到阿里云镜像仓库（ACR）。
 
-工作流名：`push_to_aliyun`（文件名以仓库内实际为准），触发方式 `workflow_dispatch`，镜像清单在 `images.txt`。
-
----
-
-## 0. 先看这里：验证状态
-
-本文所有结论都标注了可信度，请按标记判断：
-
-| 标记 | 含义 |
-|---|---|
-| ✅ 已验证 | 在真实 runner 上跑过，有日志 |
-| ⚠️ 待验证 | 按代码逻辑应该可行，但**没有实跑过** |
-| ❌ 已验证不可行 | 实跑失败过，**不要再试** |
-
-| 内容 | 状态 |
-|---|---|
-| 方案 A：`pull --platform` → `tag` → `push --platform` → `rmi` | ✅ 跑通 |
-| 磁盘处理：移除 `maximize-build-space` + 删预装工具链 | ✅ 有效，释放约 23G |
-| 方案 B：`docker buildx imagetools` | ❌ 被阿里云拒绝，不可用 |
-| `images.txt` 同一镜像写多行 `--platform` 拿多架构 | ⚠️ 逻辑成立，未实跑 |
-| 单 tag 多架构（`docker manifest create`） | ⚠️ 未实跑 |
-| 重名检测 / 平台前缀 tag 命名 | ⚠️ 代码沿用，只有「单镜像无前缀」这条路径被实跑验证过 |
-
-**一句话结论：现在能用的是方案 A；方案 B 在本仓库已被证伪，仅作历史记录保留。**
+工作流：`.github/workflows/push_to_aliyun.yml`，名称 `push_to_aliyun`，仅支持手动触发
+（`workflow_dispatch`，`push:` 分支入口保持注释状态）。
 
 ---
 
-## 目录
+## 0. 验证状态总表
 
-- [1. 背景：为什么不用 maximize-build-space](#1-背景为什么不用-maximize-build-space)
-- [2. images.txt 格式](#2-imagestxt-格式)
-- [3. 必填 Secrets](#3-必填-secrets)
-- [4. Tag 命名规则](#4-tag-命名规则)
-- [5. 方案 A：pull / tag / push（✅ 唯一可用方案）](#5-方案-apull--tag--push-唯一可用方案)
-- [6. 方案 B：buildx imagetools（❌ 已验证不可用）](#6-方案-bbuildx-imagetools-已验证不可用)
-- [7. 多架构需求怎么处理](#7-多架构需求怎么处理)
-- [8. 常见问题排查](#8-常见问题排查)
-- [9. 明确无效的做法（别再试）](#9-明确无效的做法别再试)
-- [10. 维护记录](#10-维护记录)
+> **原则：没有实跑日志支撑的能力，不得写成"可用"。** 本表三档：
+> ✅ 已实测通过 ｜ ⚠️ 代码支持但未实跑 ｜ ❌ 已实测不可行
 
----
-
-## 1. 背景：为什么不用 maximize-build-space
-
-早期工作流用 `easimon/maximize-build-space@master` 想「扩容」，结果反复把根分区写满。原因已查实：
-
-- GitHub 托管 `ubuntu-latest` 只有**一块 150G NVMe**，根分区就是唯一数据盘：
-
-  ```text
-  nvme0n1        150G disk
-  ├─nvme0n1p1  148.9G ext4   /          ← 唯一数据盘 = 根分区
-  ├─nvme0n1p13  1023M ext4   /boot
-  └─nvme0n1p15   106M vfat   /boot/efi
-  ```
-
-  ```text
-  /dev/root  ext4  145G  59G  86G  41%  /
-  ```
-
-- 该 action 的做法是在**根分区上创建 loop 文件**（`/pv.img` 105G + `/mnt/tmp-pv.img` 4G），再建 LVM 挂到 `/var/lib/docker`。机器没有第二块盘、`/mnt` 也在根分区上，这 109G 实际写在 `/` 里：
-
-  ```text
-  -rw-r--r-- 1 root root  4.0G  /mnt/tmp-pv.img
-  -rw-r--r-- 1 root root  105G  /pv.img
-  /dev/root  145G  145G  100M  100%  /
-  ```
-
-- `/var/lib/docker` 上那个 106G 的 `buildvg-buildlv` 是 loop 文件伪装出来的，不是真实扩容盘。
-
-**结论：该 action 在单盘 runner 上只会加速爆盘，已彻底移除。**
-
-其他已确认的环境事实：
-
-- `Storage Driver: overlayfs`、`Docker Root Dir: /var/lib/docker` → 不走 containerd image store，**无需**给 `/var/lib/containerd` 做 bind mount。
-- 根分区 inode 充裕（6%），爆盘与 inode 无关。
-- runner 镜像预装 6 个镜像（约 3.7G，`ghcr.io/github/gh-aw-*`、`github-mcp-server` 等），方案 A 开头的 `docker system prune -af` 会清掉，属正常。
+| 能力 | 状态 | 证据 |
+|---|---|---|
+| 普通行（不带 `--platform`）单架构推送 | ✅ | 单镜像 mediawall 首轮成功，`All images processed successfully.` |
+| 同一镜像多行 `--platform` 拿多架构 | ✅ | deno 双平台；amd64 `f3cb2ed6f6bc…`、arm64 `b88a56d443b9…`，与上游平台 digest 一致 |
+| ACR 接受 arm64 单平台 manifest | ✅ | 同上，两次 push 均 200，无 403 |
+| 平台前缀写在 tag、一个镜像一个仓库 | ✅ | 两次 push 均指向同一仓库 `deno`，tag 为 `linux_amd64_latest` / `linux_arm64_latest` |
+| `--platform=X`（等号写法） | ⚠️ | 解析已兼容，仍未实跑 |
+| 同名镜像跨 namespace 给仓库名加前缀 | ⚠️ | 分支存在，从未触发 |
+| `images.txt` 里写 `@sha256:` digest | ⚠️ | 命名解析已处理，未实跑 |
+| 固定版本 tag（非 `latest`） | ⚠️ | 只跑过 `latest` |
+| 单 tag 同时含 amd64+arm64 | ⚠️ | 未验证；候选方案见 §8.2 |
+| 方案 B：`docker buildx imagetools create` | ❌ | ACR 403，见 §7 |
+| `easimon/maximize-build-space` 扩容 | ❌ | 直接写满根分区，见 §9 |
 
 ---
 
-## 2. images.txt 格式
+## 1. 背景与硬约束
 
-每行一个镜像，空行忽略，`#` 开头为注释。可选带 `--platform`。
+### 1.1 为什么需要"重新 tag"这一层
+
+上游镜像（docker.io / ghcr.io 等）在国内拉取不稳定，本仓库的作用是：
+**在 GitHub 托管 runner 上把镜像拉到境外侧网络可访问的位置，再推到 ACR，供国内消费。**
+
+### 1.2 磁盘：只有一块盘
+
+GitHub 托管的 `ubuntu-latest` 只有一块 150G NVMe，**根分区就是唯一数据盘**：
 
 ```text
-# 普通镜像
-xiongli870110/mediawall:nas20261129
-nginx:1.27-alpine
-
-# 指定平台（会体现在 tag 前缀上）
-mcr.microsoft.com/mssql/server:2022-latest --platform linux/amd64
-
-# 注释掉的行不会处理
-# redis:7.4
-
-# 也兼容 digest 形式
-# ghcr.io/foo/bar@sha256:xxxxx
+nvme0n1        150G disk
+├─nvme0n1p1  148.9G ext4   /          ← 唯一数据盘，LVM 后表现为 /dev/root 或 /dev/mapper/cow-root
+├─nvme0n1p13  1023M ext4   /boot
+├─nvme0n1p14     4M part
+└─nvme0n1p15   106M vfat   /boot/efi
 ```
 
-- `--platform` 可写在镜像名前后，脚本用 `sed` 剥离后取第一个 token 作为镜像名。
-- digest 形式会去掉 `@sha256:...` 再取名字和 tag。
+根分区挂载点名字会变（`/dev/root`、`/dev/mapper/cow-root` 都见过），
+**不要按设备名写死判断，一律用 `df /`。**
+
+### 1.3 Docker 存储
+
+```text
+Docker Root Dir: /var/lib/docker
+Storage Driver: overlayfs
+```
+
+即经典 overlayfs image store，**不是 containerd image store**。
+因此任何"给 `/var/lib/containerd` 做 bind mount"的思路都不适用，已废弃。
 
 ---
 
-## 3. 必填 Secrets
+## 2. `images.txt`
 
-`Settings → Secrets and variables → Actions`：
+每行一个镜像，逐行处理：
 
-| Secret | 说明 | 示例 |
+```text
+# 注释行，忽略
+denoland/deno:latest --platform linux/amd64
+denoland/deno:latest --platform linux/arm64
+```
+
+规则：
+
+- 空行忽略，`#` 开头为注释。
+- `--platform` 可写在镜像**前面或后面**，也支持 `--platform=linux/arm64`。
+- 不带 `--platform` 时，按 runner 本机架构（amd64）处理。
+- 兼容 `image@sha256:...` 形式（此时 tag 段缺失，默认按 `latest` 命名）。
+- **同一个镜像写两行、各带一个 `--platform`，就是"多架构"的实现方式**（见 §8.1）。
+
+行的解析顺序：先摘掉 `--platform` 参数 → 取剩余部分第一个 token 作为镜像引用。
+
+---
+
+## 3. Secrets
+
+| Secret | 说明 |
+|---|---|
+| `ALIYUN_REGISTRY` | 如 `registry.cn-hangzhou.aliyuncs.com` |
+| `ALIYUN_NAME_SPACE` | ACR 命名空间，如 `rakerjx` |
+| `ALIYUN_REGISTRY_USER` | 登录用户名 |
+| `ALIYUN_REGISTRY_PASSWORD` | 登录密码 / 访问凭证 |
+
+工作流内以 `env` 注入，登录用 `--password-stdin`，不落盘、不出现在日志。
+
+---
+
+## 4. 工作流结构
+
+| # | 步骤 | 作用 |
 |---|---|---|
-| `ALIYUN_REGISTRY` | 仓库域名 | `registry.cn-hangzhou.aliyuncs.com` |
-| `ALIYUN_NAME_SPACE` | 命名空间 | `my-namespace` |
-| `ALIYUN_REGISTRY_USER` | 账号 | `xxx@yyy` |
-| `ALIYUN_REGISTRY_PASSWORD` | 密码 / AccessKey 密码 | — |
+| 1 | `Report disk before prep` | 记录起始 `df -hT` / `df -i` |
+| 2 | `Remove unused preinstalled toolchains` | 删 dotnet / android / ghc / swift / boost / CodeQL，释放 ~23G |
+| 3 | `Guard root disk usage` | 根分区 ≥90% 直接失败，避免拉到一半爆盘 |
+| 4 | `Prepare docker workspace` | `docker system prune -af --volumes`，打印 Docker Root Dir 与占用 |
+| 5 | `Checkout Code` | `actions/checkout@v4` |
+| 6 | `Build and push image Aliyun` | 两轮循环：重名检测 → 逐行 pull/tag/push/rmi |
+| 7 | `Check root disk usage at the end` | 结束时再判一次阈值 |
+| 8 | `Final disk report` | 最终 `df` / `docker system df` |
 
-目标地址：`$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/<tag>`。
+环境变量：
+
+| 变量 | 默认 | 含义 |
+|---|---|---|
+| `DISK_LOW_WATER_MARK_GB` | `10` | 剩余空间低于此值就 prune |
+| `ROOT_DISK_USAGE_GUARD` | `90` | 开始前上限，超过即失败 |
+| `ROOT_DISK_USAGE_THRESHOLD` | `90` | 结束后上限 |
+| `ROOT_DISK_USAGE_ACTION` | `fail` | 超过阈值的动作（`fail` / `warn`） |
 
 ---
 
-## 4. Tag 命名规则
+## 5. 仓库与 Tag 命名规则
+
+**一个镜像 = 一个仓库；架构差异体现在 tag 上。**
+
+```text
+仓库：<namespace>_<镜像名>            （仅同名冲突时加 namespace 前缀）
+tag ：<平台>_<原 tag>                 （平台里的 / 换成 _）
+```
+
+完整形式：
+
+```text
+$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE[/<namespace>_]<镜像名>:<平台>_<tag>
+```
+
+实例：
+
+```text
+registry.cn-hangzhou.aliyuncs.com/rakerjx/deno:linux_amd64_latest
+registry.cn-hangzhou.aliyuncs.com/rakerjx/deno:linux_arm64_latest
+```
+
+ACR 控制台里表现为**一个仓库 `deno`、两个 tag**。
+
+### 5.1 为什么前缀在 tag 上，而不是仓库名上
+
+早期规则是把平台前缀拼进仓库名，结果：
+
+```text
+linux_amd64_deno:latest
+linux_arm64_deno:latest
+```
+
+一个镜像产生两个仓库，N 个镜像 × 2 平台 = 2N 个仓库。后果：
+
+- 公开/私有、访问控制、清理策略（lifecycle）要按仓库逐个设一遍；
+- 仓库列表里镜像名被架构前缀淹没，难检索。
+
+移到 tag 上之后：N 个镜像 = N 个仓库，权限与策略只需配一次。
+
+> ⚠️ 该命名规则自 2026-12-20 起生效。更早推上去的 `linux_amd64_xxx` / `linux_arm64_xxx`
+> 仓库不会被再次更新，**建议手动删除**，避免误拉旧 tag。
+
+### 5.2 重名处理（`name_space_prefix`）
+
+若 `images.txt` 中不同 namespace 下出现**同名镜像**（如 `a/redis:7` 与 `b/redis:7`），
+第 1 轮检测会被标记为重名，第 2 轮给仓库名加 `<namespace>_` 前缀：
+
+```text
+rakerjx/a_redis:linux_amd64_7
+rakerjx/b_redis:linux_amd64_7
+```
+
+> ⚠️ 此分支尚未实跑验证。
+
+### 5.3 生产建议：用固定版本 tag
+
+`latest` 是浮动 tag。若一个镜像写了多行 `--platform`，**每行都会独立 pull 一次**，
+两次 pull 之间上游若跨了构建，两个架构就可能来自不同版本。
+正式同步请写死版本：
+
+```text
+denoland/deno:2.4.1 --platform linux/amd64
+denoland/deno:2.4.1 --platform linux/arm64
+```
+
+---
+
+## 6. 方案 A：`docker pull --platform` + `docker push --platform` ✅
+
+### 6.1 核心逻辑
 
 ```bash
-new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$name_space_prefix$image_name_tag"
+docker pull "$image" --platform "$platform"      # 只拉单平台 image manifest
+docker tag "$image" "$new_image"
+docker image push --platform "$platform" "$new_image"
 ```
 
-两条**前缀**规则，可叠加：
-
-1. **重名检测**：不同 namespace 下出现**同名镜像**（比较镜像名，不含 tag）时，给所有同名镜像加 `namespace_` 前缀。
-2. **平台前缀**：写了 `--platform linux/arm64` → 前缀 `linux_arm64_`（`/` 换成 `_`）。
-
-| images.txt 行 | 目标 tag |
-|---|---|
-| `nginx:1.27-alpine` | `<ns>/nginx:1.27-alpine` ✅ 实跑验证过同形态 |
-| `nginx:1.27-alpine --platform linux/amd64` | `<ns>/linux_amd64_nginx:1.27-alpine` ⚠️ 未实跑 |
-| `foo/redis:7` + `bar/redis:7` | `<ns>/foo_redis:7`、`<ns>/bar_redis:7` ⚠️ 未实跑 |
-
-⚠️ 前缀**拼在 tag 名之前**，`name` 部分会变，消费端拉取时要按这个规则写。
-
----
-
-## 5. 方案 A：pull / tag / push（✅ 唯一可用方案）
-
-### 5.1 原理
-
-正常拉镜像到本地 Docker，改 tag 后推走，**每处理完一个立即 `rmi` + prune**，同一时刻只占一个镜像的空间。删掉预装工具链后根分区可用约 109G。
-
-### 5.2 步骤顺序
+`--platform` 让 docker 只针对**指定的单个平台 manifest** 操作，**不碰 index，也就不会带上
+buildx 产生的 attestation**。这正是能过 ACR 的原因——moby 自己会把这点打印出来：
 
 ```text
-1. Report disk before prep            # df -hT / 与 inode
-2. Remove unused preinstalled toolchains
-   ├─ /usr/share/dotnet、/usr/local/lib/android、/opt/ghc
-   ├─ /usr/local/swift、/usr/local/share/boost、/opt/hostedtoolcache/CodeQL
-   └─ apt clean                        # 实测释放约 23G（59G → 36G）
-3. Guard root disk usage              # 起始使用率 ≥90% 直接 fail
-4. Prepare docker workspace           # docker system prune -af --volumes
-5. Checkout Code
-6. Build and push image Aliyun
-   ├─ 第 1 轮：扫 images.txt，检测同名不同 namespace
-   └─ 第 2 轮：逐行 pull --platform → tag → push --platform → rmi → 打印 df / docker system df
-7. Check root disk usage at the end
-8. Final disk report
+Info -> Using --platform pushes only the specified platform manifest of a multi-platform image index.
+        Other components, like attestations, will not be included.
 ```
 
-### 5.3 关键环境变量
+**代价：一个 tag 只能落一个架构。** 多架构走 §8.1。
 
-| 变量 | 默认 | 作用 |
-|---|---|---|
-| `DISK_LOW_WATER_MARK_GB` | `10` | 每个镜像处理前检查 `/` 剩余；低于该值先 prune 再拉 |
-| `ROOT_DISK_USAGE_GUARD` | `90` | 开始前根分区使用率上限，超了直接 abort |
-| `ROOT_DISK_USAGE_THRESHOLD` | `90` | 结束时的检查阈值 |
-| `ROOT_DISK_USAGE_ACTION` | `fail` | 结束时超阈值的行为（`fail` / `warn`） |
+### 6.2 push 平台判定
 
-> 监控对象是 **`/`**，不是 `/var/lib/docker`——后者在旧方案里是假扩容盘。
+非本机架构的镜像，`docker image inspect` 拿到的 `.Os` / `.Architecture` 可能是**两个空值**，
+直接拼出来就是 `"/"`，拿去 push 会报 `Invalid platform`。因此判定顺序是：
 
-### 5.4 push 为什么必须带 `--platform`
+1. 行内显式 `--platform` → **以它为准**；
+2. 否则用本地镜像真实平台（`{{.Os}}/{{.Architecture}}`）；
+3. 两者都拿不到 → 直接报错退出。
+
+同时对"显式平台"做一致性校验：若 inspect 得到的平台与行内声明不符，报错退出，
+**防止把 amd64 的内容静默推成 arm64 的 tag**。
 
 ```bash
-push_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$new_image")
-docker image push --platform "$push_platform" "$new_image"
+detected=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$new_image" 2>/dev/null || true)
+if [ "$detected" = "/" ]; then
+    detected=""
+fi
+
+if [ -n "$platform" ]; then
+    want=$(echo "$platform" | cut -d/ -f1,2)
+    if [ -n "$detected" ] && [ "$detected" != "$want" ]; then
+        echo "Error: pulled image is $detected but line requests $platform"
+        exit 1
+    fi
+    push_platform="$platform"
+elif [ -n "$detected" ]; then
+    push_platform="$detected"
+else
+    echo "Error: cannot determine platform for $new_image"
+    exit 1
+fi
 ```
 
-上游镜像多用 buildx 构建，index 里带 attestation manifest（config mediaType 为 `application/vnd.oci.empty.v1+json`），**阿里云会直接 403 拒收**。显式指定单一平台只推该平台 image manifest，不碰 index 也不碰 attestation，绕开该限制。
+> 若某天遇到 `does not match the specified platform`（moby 认为本地平台未知），
+> 该分支可退化为不带 flag 的 `docker image push "$new_image"`——因为
+> `pull --platform` 拉下来的本来就是单平台 manifest，不会牵扯 index/attestation。
 
-**代价**：一个 tag 只能落一个架构。要多架构见[第 7 节](#7-多架构需求怎么处理)。
+### 6.3 每行的资源回收
 
-### 5.5 实测数据（✅ 2026-12）
+push 完成后立即：
 
-```text
-开始          /dev/root  145G  59G  86G  41% /
-删工具链后    /dev/root  145G  36G 109G  25% /
-单镜像跑完    /dev/root  145G  33G 113G  23% /
-inode        1072483 → 552494
+```bash
+docker rmi "$image_ref"   # 上游引用
+docker rmi "$new_image"   # 临时 tag
+docker image prune -f
 ```
 
-单镜像 `xiongli870110/mediawall:nas20261129` 全程无压力，日志以 `All images processed successfully.` 结束。
+配合每行开头的低水位检查（`DISK_LOW_WATER_MARK_GB`），保证长时间批量不吃满磁盘。
 
 ---
 
-## 6. 方案 B：buildx imagetools（❌ 已验证不可用）
+## 7. 方案 B：`docker buildx imagetools` ❌ 已验证不可行
 
-> **本节仅作失败记录，防止后人重复踩坑。不要启用。**
+思路是直接用 `imagetools create` 把上游 index 整体复制到 ACR。**实测失败，不是参数问题。**
 
-### 6.1 原设想
-
-`docker buildx imagetools create` 是纯 registry 操作，理论上直接搬 manifest，本地零磁盘占用，还能保留全平台。
-
-### 6.2 实际结果（❌ 实跑失败）
+### 7.1 失败原文
 
 ```text
-#1 copying sha256:0de27b0d…  ← 真实平台 manifest（方案 A 推上去的同一 digest）
-#1 copying sha256:5436280…   ← 上游 buildx 留下的 attestation manifest
+#1 copying sha256:0de27b0d…  ← 真实平台 manifest
+#1 copying sha256:5436280…   ← attestation manifest
 ERROR: failed commit on ref "manifest-sha256:5436280…"
-        unexpected status from PUT … : 403 Forbidden
-        denied: unknown manifest class for application/vnd.oci.empty.v1+json
+       unexpected status from PUT … : 403 Forbidden
+       denied: unknown manifest class for application/vnd.oci.empty.v1+json
 ```
 
-`auto` 模式按设计降级为「只复制真实平台」后，**仍然失败**，报的是同一个 ref、同一个错误：
+降级为"只复制真实平台"后仍然失败于同一环节：
 
 ```text
 Whole-index copy rejected, retrying with real platforms only...
 ERROR: … 403 Forbidden
 denied: unknown manifest class for application/vnd.oci.empty.v1+json
-=== Result manifest … === ERROR: …: not found
 ```
 
-### 6.3 原因
+### 7.2 结论
 
-- `application/vnd.oci.empty.v1+json` 是 buildkit attestation 的「空 config」media type，**本 ACR 实例不支持**，见到就 403。
-- `docker buildx imagetools create` **没有剔除 attestation 的开关**。只要源镜像带 provenance/sbom（buildx 默认开），无论整体复制 index 还是按平台 digest 复制，attestation 都会被一起 PUT。
-- 因此这不是参数问题、也不是脚本 bug，是**服务端 + 工具组合的死路**，无法靠调参绕过。
+- 上游镜像大量带 buildx attestation，其 config 的 mediaType 为
+  `application/vnd.oci.empty.v1+json`，**ACR 见到这个类型直接 403**。
+- `imagetools create` **没有**剔除 attestation 的开关。
+- index 整体复制失败后 `auto` 降级为按平台 digest 逐个复制，**仍失败于同一个 ref**。
 
-### 6.4 移除原因总结
+因此 **不要再对本 ACR 使用 `docker buildx imagetools create`**。
 
-| 项 | 结果 |
+> `docker buildx imagetools inspect` 是只读查询，**不会**触发 403，仍可用于验证。
+
+---
+
+## 8. 多架构
+
+### 8.1 路线 1（推荐）：同一个镜像写两行 `--platform` ✅
+
+```text
+denoland/deno:latest --platform linux/amd64
+denoland/deno:latest --platform linux/arm64
+```
+
+产出两个独立 tag，住在同一个仓库：
+
+```text
+deno:linux_amd64_latest
+deno:linux_arm64_latest
+```
+
+实测（2026-12-20）：
+
+| 平台 | 目标 tag | digest | size |
+|---|---|---|---|
+| linux/amd64 | `deno:linux_amd64_latest` | `sha256:f3cb2ed6f6bc875e69399ae391530462a8ede04155d77231ffdca7715849997d` | 1429 |
+| linux/arm64 | `deno:linux_arm64_latest` | `sha256:b88a56d443b954303f8986e4b1e5b06b50198dbcaad4ea1ece689e7097e5b8cf` | 1429 |
+
+两个 digest 与上游对应平台 manifest **完全一致**，证明推上去的就是目标平台的清单本身，
+不存在"arm64 的 tag 里装着 amd64 层"的错配。
+
+**注意：这不是一个多架构镜像。** 消费端必须自己按架构选 tag：
+
+```bash
+docker pull registry.cn-hangzhou.aliyuncs.com/rakerjx/deno:linux_arm64_latest
+```
+
+### 8.2 路线 2（未验证）：`docker manifest create` 拼单 tag ⚠️
+
+思路：两个平台 tag 已在 ACR 中存在（路线 1 的产物），引用这两个 digest 拼第三个 tag。
+
+理论优势：`docker manifest create` 只引用已经存在的 manifest digest，
+**不会把 attestation 带进来**，因此可能绕开 §7 的 403。
+
+未验证的风险点：
+
+- `docker manifest` 是客户端 experimental 功能，行为随 docker 版本漂移；
+- ACR 是否接受 `application/vnd.docker.distribution.manifest.list.v2+json` 未测；
+- 需要额外维护第三个 tag，且它与两个源 tag 的生命周期要同步。
+
+**在实跑通过之前，本节只能作为候选方案，不得写进使用说明。**
+
+---
+
+## 9. 磁盘：为什么删掉了 `maximize-build-space` ❌
+
+### 9.1 爆盘根因
+
+早期使用 `easimon/maximize-build-space@master`，它在**根分区上创建 loop 文件**
+（`/pv.img` 105G + `/mnt/tmp-pv.img` 4G）再叠 LVM。因为 `/mnt` 也在根分区，
+这些文件本身就是根分区里的普通文件，于是：
+
+- 直接写满 `/`；
+- `docker info` 里那个 106G 的 `buildvg-buildlv` 是 loop 文件伪装的，**不是真扩容**。
+
+**结论：彻底移除该 action，直接用根分区。** 空间靠删预装工具链腾出来。
+
+### 9.2 实测空间曲线
+
+| 阶段 | Used | Avail | Use% |
+|---|---|---|---|
+| 开始 | 59G | 86G | 41% |
+| 删工具链后 | 36G | 109G | 25% |
+| 单镜像跑完 | 33G | 113G | 23% |
+
+inode 从 1072483 降到 552494（6% → 3%），**inode 从来不是瓶颈**。
+
+deno 双平台（两行）跑完：29G used / 116G avail / 20%，仍有余量。
+按此估算，普通镜像可安全批量处理**十余个**；超大镜像需观察 `DISK_LOW_WATER_MARK_GB` 是否频繁触发。
+
+---
+
+## 10. 排查手册
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `Invalid platform "/" is an invalid OS component of "/"` | 非本机架构镜像 `inspect` 返回空值 | 已修：有 `--platform` 就用行内声明（§6.2） |
+| `denied: unknown manifest class for application/vnd.oci.empty.v1+json` | 推了带 attestation 的 index | 不要用 `imagetools create`；`push` 必须带 `--platform` |
+| `does not match the specified platform` | moby 认为本地平台未知 | 该分支退化为不带 flag 的 `docker image push` |
+| 根分区写满 / `no space left on device` | 未删工具链，或单镜像过大 | 检查 §2 是否生效；调低 `DISK_LOW_WATER_MARK_GB` |
+| push 成功但 ACR 里看不到 | 看错了仓库层级 | 新规则下仓库是镜像名，架构在 tag 里（§5） |
+| `pull` 卡住或超时 | 上游网络抖动 | 重跑；必要时缩短单次批量 |
+
+验证已推内容的架构（只读，不触发 403）：
+
+```bash
+docker buildx imagetools inspect registry.cn-hangzhou.aliyuncs.com/<namespace>/<repo>:<tag>
+```
+
+期望 `Platform: linux/<arch>`，且 `MediaType` 是 **image manifest**（不是 index）。
+
+---
+
+## 11. 已验证无效的做法
+
+以下都已尝试并排除，**不要再建议**：
+
+- 清理 `/tmp`、`/var/log`、`/home/runner/work` —— 占用可忽略；
+- 清 journal 日志、清 apt cache —— 无实质收益；
+- 给 `/var/lib/containerd` 做 bind mount —— 本环境用的是 `/var/lib/docker` + overlayfs；
+- `easimon/maximize-build-space` —— 直接导致爆盘（§9）；
+- 限制 runner 并发 / 申请专用 runner —— 与问题无关；
+- 怀疑多人共用 runner —— 托管 runner 每次都是全新机器；
+- `docker buildx imagetools create` —— ACR 403（§7）。
+
+---
+
+## 12. 维护记录
+
+| 日期 | 事件 |
 |---|---|
-| 整体 index 复制 | ❌ 403 |
-| 平台过滤后重建 index | ❌ 403（attestation 仍被上传） |
-| 换 `COPY_MODE` | ❌ 三档全部无效 |
-| 磁盘占用 | 确实接近零，但推不上去没有意义 |
+| — | 首次跑通单镜像（mediawall），push digest `sha256:0de27b0d…`，根分区峰值 41% |
+| — | 移除 `maximize-build-space`，改为删预装工具链，空间 41% → 25% |
+| — | 方案 B（`imagetools create`）实测 403，标记为不可行 |
+| — | 修复跨架构 `push_platform="/"` 问题，arm64 首次推送成功 |
+| 2026-12-20 | deno 双平台验证：amd64 `f3cb2ed6f6bc…` / arm64 `b88a56d443b9…`，digest 与上游一致 |
+| 2026-12-20 | 命名规则改为"平台前缀入 tag、一个镜像一个仓库"，实跑通过：同仓库 `deno` 下 `linux_amd64_latest` / `linux_arm64_latest`，根分区 20% |
 
-已从仓库移除该工作流。**方案 A 是当前唯一可用路径。**
-
----
-
-## 7. 多架构需求怎么处理
-
-方案 A 一个 tag 只能落一个架构，ACR 又不接受 attestation，所以「单 tag 多架构」没有轻松解法。两个方向：
-
-### 7.1 分 tag 存放（⚠️ 待验证）
-
-`docker pull --platform linux/arm64` 在 amd64 runner 上**只下载、不解压、不需要 qemu**，`push --platform linux/arm64` 也合法。所以在 `images.txt` 里同一个镜像写两行：
-
-```text
-xiongli870110/mediawall:nas20261129 --platform linux/amd64
-xiongli870110/mediawall:nas20261129 --platform linux/arm64
-```
-
-按脚本逻辑应产出两个互不覆盖的 tag：
-
-```text
-<ns>/linux_amd64_mediawall:nas20261129
-<ns>/linux_arm64_mediawall:nas20261129
-```
-
-- **优点**：零代码改动，磁盘仍是一次一个镜像。
-- **注意**：写之前确认上游真有该架构，否则 pull 会报 `no matching manifest for linux/arm64`。
-- **状态**：⚠️ 逻辑成立但未实跑，第一次用时请盯日志里 `Source / Target` 两行是否如预期。
-
-### 7.2 单 tag 多架构（⚠️ 待验证，较脏）
-
-用 `docker manifest` 手动拼一个 manifest list——它只推 manifest list，不涉及 attestation：
-
-```bash
-SRC="xiongli870110/mediawall:nas20261129"
-DST="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/mediawall:nas20261129"
-parts=()
-
-for p in linux/amd64 linux/arm64; do
-  docker pull --platform "$p" "$SRC"
-  tmp="${DST}-$(echo "$p" | tr '/' '-')"
-  docker tag "$SRC" "$tmp"
-  docker push "$tmp"
-  docker rmi "$SRC" "$tmp" >/dev/null 2>&1 || true
-  parts+=("$tmp")
-done
-
-docker manifest create "$DST" "${parts[@]}"
-docker manifest push --purge "$DST"
-```
-
-已知缺陷：
-
-- 临时 tag（`…-linux-amd64` 这类）会**残留在阿里云仓库里**，需要手动或走 API 删除，比 7.1 脏。
-- `docker manifest create` 要求目标仓库已有对应 blob（上面已 push，满足）。
-- **状态**：⚠️ 未实跑，若采用请先单镜像试验。
-
----
-
-## 8. 常见问题排查
-
-### 8.1 根分区 100%，或出现 `/pv.img`
-
-确认 YAML 里没有 `maximize-build-space`：
-
-```bash
-grep -rn "maximize-build-space" .github/workflows/   # 应无输出
-```
-
-### 8.2 `Guard root disk usage` 直接 abort（≥90%）
-
-托管 runner 本应干净，出现说明环境异常或有残留。先清一次：
-
-```bash
-docker system prune -af --volumes
-df -hT /
-```
-
-### 8.3 报 `no space left on device`
-
-- 单镜像解压后接近/超过 ~100G → 拆分 `images.txt` 分批跑。
-- 或 `images.txt` 里有重复行导致反复拉取。
-
-### 8.4 阿里云报 `unknown manifest class for application/vnd.oci.empty.v1+json`
-
-- 用方案 A 的 `push --platform`（[5.4](#54-push-为什么必须带---platform)）即可，因为它不推 index。
-- 如果你在用 `imagetools` / `buildx` / 任何基于 index 的方式：**放弃**，见[第 6 节](#6-方案-bbuildx-imagetools-已验证不可用)。
-
-### 8.5 私有源 401 / Docker Hub 429
-
-方案 A 只 `docker login` 了阿里云。私有源需额外登录：
-
-```yaml
-- name: Login source registry (optional)
-  run: echo "${{ secrets.GHCR_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-```
-
-### 8.6 `no matching manifest for linux/xxx`
-
-上游没有该架构。先确认：
-
-```bash
-docker buildx imagetools inspect nginx:1.27-alpine   # 只读，不推，安全
-```
-
-注意 `imagetools inspect` **只读查看**是没问题的，出问题的只是 `create` 推送。
-
-### 8.7 推上去发现只有 amd64
-
-方案 A 的固有限制，按[第 7 节](#7-多架构需求怎么处理)处理。
-
----
-
-## 9. 明确无效的做法（别再试）
-
-以下手段在本仓库历史排查中**已验证无效**：
-
-| ❌ 做法 | 原因 |
-|---|---|
-| 清理 `/tmp`、`/var/log`、`/home/runner/work` | 合计只有几百 MB，与爆盘无关 |
-| 清 journal、apt cache、调 workspace 保留策略 | 同上，收益可忽略 |
-| 给 `/var/lib/containerd` 做 bind mount | Storage Driver 是 `overlayfs`，不走 containerd image store |
-| `easimon/maximize-build-space` | 单盘环境写 105G loop 文件，是爆盘根因 |
-| 限制 runner 并发 / 申请专用 runner | 托管 runner 每次干净环境，问题不在这里 |
-| 怀疑多人共用同一台 runner | 无证据；`/home/runner/work` 只有 2.4M~3MB |
-| `docker buildx imagetools create` 推送到本 ACR | 403，attestation 无法剔除，见[第 6 节](#6-方案-bbuildx-imagetools-已验证不可用) |
-
----
-
-## 10. 维护记录
-
-```text
-2026-12  定位爆盘根因（单块 150G 盘 + maximize-build-space 的 loop 文件），移除该 action
-2026-12  方案 A 跑通：41% → 25% → 23%，单镜像 mediawall:nas20261129 成功
-2026-12  尝试方案 B（buildx imagetools）：403 unknown manifest class，
-         确认本 ACR 不支持 application/vnd.oci.empty.v1+json，方案 B 废弃
-2026-12  重写 README，标注验证状态；临时诊断工作流 check_disk.yml 可删除
-```
-
-**维护原则**：新增任何推送方式前，先用单镜像实跑，并把「验证状态」同步更新到[第 0 节](#0-先看这里验证状态)的表里。没有实跑证据的写法不要写成「可用」。
+> 记录原则：只写有日志或 digest 支撑的事实；时间未记录的标 `—`，不臆造。
