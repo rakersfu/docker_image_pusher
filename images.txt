@@ -1,1 +1,5 @@
-xiongli870110/mediawall:nas20261129
+#xiongli870110/mediawall:nas20261129
+
+# 多平台验证：同一个镜像写两行 --platform
+denoland/deno:latest --platform linux/amd64
+denoland/deno:latest --platform linux/arm64
