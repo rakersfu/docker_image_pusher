@@ -10,9 +10,12 @@ env:
   ALIYUN_NAME_SPACE: "${{ secrets.ALIYUN_NAME_SPACE }}"
   ALIYUN_REGISTRY_USER: "${{ secrets.ALIYUN_REGISTRY_USER }}"
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
+
   DISK_LOW_WATER_MARK_GB: "8"
   DISK_CRITICAL_WATER_MARK_GB: "4"
+
   ROOT_DISK_USAGE_THRESHOLD: "80"
+  ROOT_DISK_USAGE_ACTION: "fail"
 
 jobs:
   build:
@@ -77,28 +80,102 @@ jobs:
         docker system df || true
         echo "=============================================================================="
 
-    - name: Check root disk usage
+    # ------------------------------------------------------------------
+    # 诊断：先看根分区到底被谁占满
+    # ------------------------------------------------------------------
+    - name: Diagnose root filesystem usage
+      run: |
+        set -e
+        echo "=== Root filesystem usage before cleanup ==="
+        df -hT /
+        echo ""
+        echo "=== Top-level root directory usage (single filesystem) ==="
+        du -xh --max-depth=1 / 2>/dev/null | sort -rh | head -n 30 || true
+        echo ""
+        echo "=== Deep usage under common paths ==="
+        for dir in /home /var /tmp /opt /srv /root /usr; do
+          if [ -d "$dir" ]; then
+            echo "--- ${dir} ---"
+            du -xh --max-depth=2 "$dir" 2>/dev/null | sort -rh | head -n 25 || true
+          fi
+        done
+        echo ""
+        echo "=== Mount table for docker/containerd/buildvg ==="
+        mount | grep -E 'docker|containerd|buildvg' || true
+        echo ""
+        echo "=== Docker info ==="
+        docker info 2>/dev/null | grep -E 'Docker Root Dir|Storage Driver' || true
+        echo ""
+        echo "=== Long-running processes ==="
+        ps -eo pid,ppid,user,etime,cmd --sort=-etime | head -n 40 || true
+        echo ""
+        echo "=== Journal disk usage ==="
+        sudo journalctl --disk-usage 2>/dev/null || true
+
+    # ------------------------------------------------------------------
+    # 自动清理：分层清理根分区常见膨胀来源
+    # ------------------------------------------------------------------
+    - name: Clean root filesystem common growth areas
+      run: |
+        set -e
+        echo "Starting root filesystem cleanup..."
+
+        echo "=== 1. Clean runner temp directories ==="
+        sudo rm -rf /home/runner/work/_temp/* 2>/dev/null || true
+        sudo rm -rf /tmp/* 2>/dev/null || true
+
+        echo "=== 2. Clean journal logs (keep last 100M) ==="
+        sudo journalctl --vacuum-size=100M 2>/dev/null || true
+
+        echo "=== 3. Clean package caches ==="
+        if command -v apt-get >/dev/null 2>&1; then
+          sudo apt-get clean 2>/dev/null || true
+          sudo rm -rf /var/cache/apt/archives/*.deb 2>/dev/null || true
+        fi
+        if command -v apk >/dev/null 2>&1; then
+          sudo apk cache clean 2>/dev/null || true
+        fi
+
+        echo "=== 4. Clean /var/tmp ==="
+        sudo rm -rf /var/tmp/* 2>/dev/null || true
+
+        echo "=== 5. Clean old runner workspace directories (optional, conservative) ==="
+        # 保守策略：只清理 7 天以上的 workspace 目录，避免误删当前/近期任务
+        if [ -d /home/runner/work ]; then
+          find /home/runner/work -mindepth 1 -maxdepth 1 -type d -mtime +7 2>/dev/null | while read -r olddir; do
+            echo "Removing old workspace dir: ${olddir}"
+            sudo rm -rf "${olddir}" 2>/dev/null || true
+          done
+        fi
+
+        echo "=== After cleanup: root filesystem usage ==="
+        df -hT /
+        echo "=============================================================================="
+        df -hT
+        echo "=============================================================================="
+
+    # ------------------------------------------------------------------
+    # 根分区阈值检查：清理后再判定
+    # ------------------------------------------------------------------
+    - name: Check root disk usage after cleanup
       run: |
         set -e
         threshold="${ROOT_DISK_USAGE_THRESHOLD}"
+        action="${ROOT_DISK_USAGE_ACTION}"
         usage=$(df / | awk 'NR==2 {print $5}' | tr -d '%')
-        echo "Root filesystem usage: ${usage}%"
-        echo "Root filesystem threshold: ${threshold}%"
+        echo "Root filesystem usage after cleanup: ${usage}%"
+        echo "Threshold: ${threshold}% | Action: ${action}"
+
         if [ "$usage" -ge "$threshold" ]; then
-          echo "::error::Root filesystem usage is ${usage}%, exceeds ${threshold}% threshold"
-          exit 1
+          if [ "$action" = "warn" ]; then
+            echo "::warning::Root filesystem usage is ${usage}%, exceeds ${threshold}% threshold, but continuing in warn mode."
+          else
+            echo "::error::Root filesystem usage is ${usage}%, exceeds ${threshold}% threshold. Cleanup was insufficient."
+            exit 1
+          fi
+        else
+          echo "Root filesystem usage is within threshold."
         fi
-
-    - name: Analyze top-level root directory usage
-      run: |
-        echo "Top root directory usage:"
-        du -h --max-depth=1 / 2>/dev/null | sort -rh | head -n 20 || true
-
-    - name: Clean runner temp directories
-      run: |
-        echo "Cleaning runner temp directories..."
-        sudo rm -rf /home/runner/work/_temp/* 2>/dev/null || true
-        sudo rm -rf /tmp/* 2>/dev/null || true
 
     - name: Checkout Code
       uses: actions/checkout@v4
