@@ -11,184 +11,62 @@ env:
   ALIYUN_REGISTRY_USER: "${{ secrets.ALIYUN_REGISTRY_USER }}"
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
 
-  DISK_LOW_WATER_MARK_GB: "8"
-  DISK_CRITICAL_WATER_MARK_GB: "4"
-
-  ROOT_DISK_USAGE_THRESHOLD: "80"
+  # 低水位线：剩余空间低于此值时清理
+  DISK_LOW_WATER_MARK_GB: "10"
+  # 根分区使用率超过此值时直接失败，避免磁盘写满后才报错
+  ROOT_DISK_USAGE_GUARD: "90"
+  # 最终判定阈值
+  ROOT_DISK_USAGE_THRESHOLD: "90"
   ROOT_DISK_USAGE_ACTION: "fail"
-
-  # 强烈建议保持为 false，除非你确认 action 的安全模式适合你们环境
-  MAXIMIZE_BUILD_SPACE_ENABLED: "false"
-
-  # 如果你们使用手动挂载，请改成真实存在的设备，例如 /dev/sdb1 或 /dev/mapper/data-docker
-  DOCKER_MOUNT_DEVICE: "/dev/mapper/data-docker"
-  DOCKER_MOUNT_POINT: "/var/lib/docker"
-  CONTAINERD_MOUNT_POINT: "/var/lib/containerd"
 
 jobs:
   build:
     name: Pull and Push to Aliyun
     runs-on: ubuntu-latest
     steps:
-    - name: Before disk prep
+    - name: Report disk before prep
       run: |
-        echo "Before disk prep"
-        echo "=============================================================================="
+        echo "=== Disk before prep ==="
         df -hT
         df -i
-        echo "=============================================================================="
-        ls -lh /pv.img /mnt/tmp-pv.img 2>/dev/null || true
-        pvdisplay 2>/dev/null || true
-        lvs 2>/dev/null || true
-        mount | grep -E 'docker|containerd|buildvg' || true
+
+    # 只删除本次任务完全用不到的预装工具链，可安全释放 20~30G
+    - name: Remove unused preinstalled toolchains
+      run: |
+        set +e
+        sudo rm -rf /usr/share/dotnet 2>/dev/null
+        sudo rm -rf /usr/local/lib/android 2>/dev/null
+        sudo rm -rf /opt/ghc 2>/dev/null
+        sudo rm -rf /usr/local/share/boost 2>/dev/null
+        sudo rm -rf /usr/share/swift 2>/dev/null
+        sudo rm -rf /opt/hostedtoolcache/CodeQL 2>/dev/null
+        sudo apt-get clean 2>/dev/null
+        sudo rm -rf /var/lib/apt/lists/* 2>/dev/null
+        echo "=== Disk after removing toolchains ==="
+        df -hT /
 
     - name: Guard root disk usage
       run: |
         set -e
-        threshold="${ROOT_DISK_USAGE_THRESHOLD}"
         usage=$(df / | awk 'NR==2 {print $5}' | tr -d '%')
-        echo "Root usage before disk prep: ${usage}%"
+        guard="${ROOT_DISK_USAGE_GUARD}"
+        avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+        echo "Root usage: ${usage}%, available: ${avail_gb}G, guard: ${guard}%"
 
-        if [ "$usage" -ge "$threshold" ]; then
-          echo "::error::Root filesystem is already ${usage}%, above ${threshold}% threshold. Refusing to continue."
+        if [ "${usage}" -ge "${guard}" ]; then
+          echo "::error::Root filesystem usage is ${usage}%, exceeds guard ${guard}%. Aborting before pulling images."
           exit 1
         fi
 
-    - name: Pre-clean safe root targets
+    - name: Prepare docker workspace
       run: |
         set -e
-        echo "Pre-cleaning safe root targets..."
-        sudo rm -rf /home/runner/work/_temp/* 2>/dev/null || true
-        sudo rm -rf /tmp/* 2>/dev/null || true
-        sudo rm -rf /var/tmp/* 2>/dev/null || true
-        sudo journalctl --vacuum-size=100M 2>/dev/null || true
-        if command -v apt-get >/dev/null 2>&1; then
-          sudo apt-get clean 2>/dev/null || true
-          sudo rm -rf /var/cache/apt/archives/*.deb 2>/dev/null || true
-        fi
-        df -hT /
-
-    - name: Maximize build space
-      if: env.MAXIMIZE_BUILD_SPACE_ENABLED == 'true'
-      uses: easimon/maximize-build-space@master
-      with:
-        root-reserve-mb: 4096
-        swap-size-mb: 128
-        remove-dotnet: 'true'
-        remove-haskell: 'true'
-        remove-android: 'true'
-        remove-codeql: 'true'
-        build-mount-path: '/var/lib/docker'
-
-    - name: Diagnose post maximize-build-space state
-      if: env.MAXIMIZE_BUILD_SPACE_ENABLED == 'true'
-      run: |
-        set -e
-        echo "=== Root usage after maximize-build-space ==="
-        df -hT /
-        echo ""
-        echo "=== LVM and loop artifacts ==="
-        ls -lh /pv.img /mnt/tmp-pv.img 2>/dev/null || true
-        pvdisplay 2>/dev/null || true
-        vgs 2>/dev/null || true
-        lvs 2>/dev/null || true
-        losetup -a 2>/dev/null || true
-        mount | grep -E 'docker|containerd|buildvg' || true
-
-    - name: Mount expanded storage manually
-      if: env.MAXIMIZE_BUILD_SPACE_ENABLED == 'false'
-      run: |
-        set -e
-        dev="${DOCKER_MOUNT_DEVICE}"
-        mount_point="${DOCKER_MOUNT_POINT}"
-        containerd_point="${CONTAINERD_MOUNT_POINT}"
-
-        if [ -z "${dev}" ] || [ ! -b "${dev}" ]; then
-          echo "::error::DOCKER_MOUNT_DEVICE is not set to a valid block device: '${dev}'"
-          echo "Please set DOCKER_MOUNT_DEVICE to your expanded disk, e.g. /dev/sdb1 or /dev/mapper/data-docker"
-          exit 1
-        fi
-
-        if mountpoint -q "${mount_point}"; then
-          echo "${mount_point} is already mounted."
-        else
-          echo "Mounting ${dev} to ${mount_point}..."
-          sudo mkdir -p "${mount_point}"
-          sudo mount "${dev}" "${mount_point}"
-        fi
-
-        echo "Mounting ${mount_point}/_containerd to ${containerd_point}..."
-        sudo mkdir -p "${mount_point}/_containerd" "${containerd_point}"
-        if ! mountpoint -q "${containerd_point}"; then
-          sudo mount --bind "${mount_point}/_containerd" "${containerd_point}"
-        fi
-
-        sudo systemctl restart docker 2>/dev/null || sudo service docker restart 2>/dev/null || true
-        sleep 3
-
-        echo "=== after manual mount ==="
-        df -hT "${mount_point}" "${containerd_point}"
-        docker info --format 'Docker Root Dir: {{.DockerRootDir}} | Storage Driver: {{.Driver}}' || true
-
-    - name: Clean maximize-build-space leftovers if safe
-      run: |
-        set -e
-        echo "Checking maximize-build-space leftovers..."
-
-        in_use=""
-        if mountpoint -q /var/lib/docker; then
-          in_use="docker"
-        fi
-        if mountpoint -q /var/lib/containerd; then
-          in_use="${in_use} containerd"
-        fi
-
-        # 只要 /var/lib/docker 或 /var/lib/containerd 还挂载着，就不要动 loop 文件
-        if [ -n "${in_use}" ]; then
-          echo "Mounts are in use: ${in_use}. Skipping unsafe loop/PV cleanup."
-          exit 0
-        fi
-
-        echo "No docker/containerd mounts detected. Attempting cleanup of loop artifacts."
-        sudo umount /var/lib/docker 2>/dev/null || true
-        sudo umount /var/lib/containerd 2>/dev/null || true
-
-        sudo lvm lvremove -f buildvg/buildlv 2>/dev/null || true
-        sudo lvm vgremove -f buildvg 2>/dev/null || true
-        sudo lvm pvremove /dev/loop0 2>/dev/null || true
-        sudo lvm pvremove /dev/loop1 2>/dev/null || true
-        sudo lvm pvremove /dev/loop2 2>/dev/null || true
-        sudo lvm pvremove /dev/loop3 2>/dev/null || true
-
-        sudo losetup -j /pv.img 2>/dev/null || true
-        sudo losetup -j /mnt/tmp-pv.img 2>/dev/null || true
-        sudo losetup -D 2>/dev/null || true
-
-        sudo rm -f /pv.img 2>/dev/null || true
-        sudo rm -f /mnt/tmp-pv.img 2>/dev/null || true
-
-        echo "Root usage after leftover cleanup:"
-        df -hT /
-
-    - name: Check root disk usage after cleanup
-      run: |
-        set -e
-        threshold="${ROOT_DISK_USAGE_THRESHOLD}"
-        action="${ROOT_DISK_USAGE_ACTION}"
-        usage=$(df / | awk 'NR==2 {print $5}' | tr -d '%')
-        echo "Root filesystem usage after cleanup: ${usage}%"
-        echo "Threshold: ${threshold}% | Action: ${action}"
-
-        if [ "$usage" -ge "$threshold" ]; then
-          if [ "$action" = "warn" ]; then
-            echo "::warning::Root filesystem usage is ${usage}%, exceeds ${threshold}% threshold, but continuing in warn mode."
-          else
-            echo "::error::Root filesystem usage is ${usage}%, exceeds ${threshold}% threshold. Root disk is still too full for safe build execution."
-            exit 1
-          fi
-        else
-          echo "Root filesystem usage is within threshold."
-        fi
+        # GitHub 托管 runner 每次都是全新机器，这里只做兜底清理
+        docker system prune -af --volumes || true
+        echo "=== Docker root dir ==="
+        docker info --format 'Docker Root Dir: {{.DockerRootDir}} | Storage Driver: {{.Driver}}'
+        echo "=== Docker disk usage ==="
+        docker system df || true
 
     - name: Checkout Code
       uses: actions/checkout@v4
@@ -199,6 +77,7 @@ jobs:
 
         echo "$ALIYUN_REGISTRY_PASSWORD" | docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"
 
+        # ---------- 第 1 轮：检测重名 ----------
         declare -A duplicate_images
         declare -A temp_map
 
@@ -212,15 +91,9 @@ jobs:
 
             clean_line=$(echo "$line" | sed 's/--platform [^ ]*//g')
             image=$(echo "$clean_line" | awk '{print $1}')
-
-            if [[ -z "$image" ]]; then
-                echo "Warning: Could not parse image name from line: $line. Skipping."
-                continue
-            fi
+            [[ -z "$image" ]] && continue
 
             image="${image%%@*}"
-            echo "Processing image: $image"
-
             image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
             name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
             name_space="${name_space}_"
@@ -236,6 +109,7 @@ jobs:
             fi
         done < images.txt
 
+        # ---------- 第 2 轮：pull / tag / push / 清理 ----------
         while IFS= read -r line || [ -n "$line" ]; do
             [[ -z "$line" ]] && continue
             line=$(echo "$line" | xargs)
@@ -244,18 +118,14 @@ jobs:
                 continue
             fi
 
-            low_mark="${DISK_LOW_WATER_MARK_GB:-8}"
-            critical_mark="${DISK_CRITICAL_WATER_MARK_GB:-4}"
-            avail_gb=$(df -BG --output=avail /var/lib/docker 2>/dev/null | tail -1 | tr -dc '0-9')
+            # 空间不足时清理（注意：这里看的是根分区，不是 /var/lib/docker）
+            low_mark="${DISK_LOW_WATER_MARK_GB:-10}"
+            avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
             avail_gb=${avail_gb:-0}
-
             if [ "$avail_gb" -lt "$low_mark" ]; then
-                echo "Low disk space (${avail_gb}G < ${low_mark}G), pruning..."
-                docker image prune -f || true
-                if [ "$avail_gb" -lt "$critical_mark" ]; then
-                    echo "Very low disk space (${avail_gb}G < ${critical_mark}G), doing aggressive prune..."
-                    docker system prune -af --volumes || true
-                fi
+                echo "Low disk space on / (${avail_gb}G < ${low_mark}G), pruning..."
+                docker image prune -af || true
+                docker system prune -af --volumes || true
             fi
 
             echo "Executing: docker pull $line"
@@ -305,19 +175,35 @@ jobs:
                 exit 1
             fi
 
+            echo "=== Cleanup after push ==="
             docker rmi "$image" > /dev/null 2>&1 || true
             docker rmi "$new_image" > /dev/null 2>&1 || true
             docker image prune -f > /dev/null 2>&1 || true
+
+            df -hT /
+            docker system df || true
 
         done < images.txt
 
         echo "All images processed successfully."
 
+    - name: Check root disk usage at the end
+      run: |
+        set -e
+        usage=$(df / | awk 'NR==2 {print $5}' | tr -d '%')
+        echo "Root usage: ${usage}% (threshold ${ROOT_DISK_USAGE_THRESHOLD}%, action ${ROOT_DISK_USAGE_ACTION})"
+        if [ "$usage" -ge "$ROOT_DISK_USAGE_THRESHOLD" ]; then
+          if [ "$ROOT_DISK_USAGE_ACTION" = "warn" ]; then
+            echo "::warning::Root filesystem usage is ${usage}%."
+          else
+            echo "::error::Root filesystem usage is ${usage}%, exceeds threshold."
+            exit 1
+          fi
+        fi
+
     - name: Final disk report
       run: |
-        echo "Final disk report"
-        echo "=============================================================================="
+        echo "=== Final disk report ==="
         df -hT
         df -i
         docker system df || true
-        echo "=============================================================================="
