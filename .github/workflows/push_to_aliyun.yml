@@ -168,12 +168,35 @@ jobs:
             echo "Tagging: $image -> $new_image"
             docker tag "$image" "$new_image"
 
-            push_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$new_image")
+            # push 平台判定：
+            #   1) 行内显式 --platform -> 以它为准（非本机架构的镜像 inspect 会返回空值）
+            #   2) 否则用本地镜像的真实平台
+            #   3) 两者都拿不到 -> 直接报错，避免把 amd64 内容推成 arm64 的 tag
+            detected=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$new_image" 2>/dev/null || true)
+            if [ "$detected" = "/" ]; then
+                detected=""
+            fi
+      
+            if [ -n "$platform" ]; then
+                want=$(echo "$platform" | cut -d/ -f1,2)
+                if [ -n "$detected" ] && [ "$detected" != "$want" ]; then
+                    echo "Error: pulled image is $detected but line requests $platform"
+                    exit 1
+                fi
+                push_platform="$platform"
+            elif [ -n "$detected" ]; then
+                push_platform="$detected"
+            else
+                echo "Error: cannot determine platform for $new_image"
+                exit 1
+            fi
+      
             echo "Pushing: $new_image ($push_platform)"
             if ! docker image push --platform "$push_platform" "$new_image"; then
                 echo "Error: Failed to push image: $new_image"
                 exit 1
             fi
+
 
             echo "=== Cleanup after push ==="
             docker rmi "$image" > /dev/null 2>&1 || true
