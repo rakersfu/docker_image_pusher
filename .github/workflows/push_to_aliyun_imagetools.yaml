@@ -1,4 +1,4 @@
-name: push_to_aliyun_B
+name: push_to_aliyun_imagetools
 
 on:
   workflow_dispatch:
