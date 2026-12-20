@@ -1,0 +1,35 @@
+name: check_disk
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Disk Info
+        run: |
+          echo "=== 1. Block Devices (lsblk) ==="
+          lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
+          
+          echo ""
+          echo "=== 2. Partition Layout (fdisk) ==="
+          sudo fdisk -l
+          
+          echo ""
+          echo "=== 3. File Systems (df) ==="
+          df -hT
+          
+          echo ""
+          echo "=== 4. Current Mounts (mount) ==="
+          mount | grep -E 'docker|containerd|buildvg' || true
+          
+          echo ""
+          echo "=== 5. LVM Status (if any) ==="
+          sudo lvm pvs || true
+          sudo lvm vgs || true
+          sudo lvm lvs || true
+          
+          echo ""
+          echo "=== 6. Docker Info ==="
+          docker info 2>/dev/null | grep -E 'Docker Root Dir|Storage Driver' || true
