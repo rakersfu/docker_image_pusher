@@ -17,6 +17,10 @@ env:
   ROOT_DISK_USAGE_THRESHOLD: "80"
   ROOT_DISK_USAGE_ACTION: "fail"
 
+  WORKSPACE_RETAIN_DAYS: "1"
+  WORKSPACE_MAX_DIRS: "10"
+  WORKSPACE_MAX_TOTAL_MB: "20480"
+
 jobs:
   build:
     name: Pull and Push to Aliyun
@@ -113,16 +117,21 @@ jobs:
         sudo journalctl --disk-usage 2>/dev/null || true
 
     # ------------------------------------------------------------------
-    # 自动清理：分层清理根分区常见膨胀来源
+    # 自动清理：诊断后执行更精确的根分区清理策略
     # ------------------------------------------------------------------
     - name: Clean root filesystem common growth areas
       run: |
         set -e
         echo "Starting root filesystem cleanup..."
 
+        WORKSPACE_RETAIN_DAYS="${WORKSPACE_RETAIN_DAYS:-1}"
+        WORKSPACE_MAX_DIRS="${WORKSPACE_MAX_DIRS:-10}"
+        WORKSPACE_MAX_TOTAL_MB="${WORKSPACE_MAX_TOTAL_MB:-20480}"
+
         echo "=== 1. Clean runner temp directories ==="
         sudo rm -rf /home/runner/work/_temp/* 2>/dev/null || true
         sudo rm -rf /tmp/* 2>/dev/null || true
+        sudo rm -rf /var/tmp/* 2>/dev/null || true
 
         echo "=== 2. Clean journal logs (keep last 100M) ==="
         sudo journalctl --vacuum-size=100M 2>/dev/null || true
@@ -136,17 +145,62 @@ jobs:
           sudo apk cache clean 2>/dev/null || true
         fi
 
-        echo "=== 4. Clean /var/tmp ==="
-        sudo rm -rf /var/tmp/* 2>/dev/null || true
+        echo "=== 4. Clean old /var/log files (>7d, non-active logs) ==="
+        sudo find /var/log -type f -mtime +7 -delete 2>/dev/null || true
+        sudo find /var/log -type f -name '*.gz' -delete 2>/dev/null || true
 
-        echo "=== 5. Clean old runner workspace directories (optional, conservative) ==="
-        # 保守策略：只清理 7 天以上的 workspace 目录，避免误删当前/近期任务
+        echo "=== 5. Clean old runner workspace directories with configurable retention ==="
         if [ -d /home/runner/work ]; then
-          find /home/runner/work -mindepth 1 -maxdepth 1 -type d -mtime +7 2>/dev/null | while read -r olddir; do
-            echo "Removing old workspace dir: ${olddir}"
+          # 5.1 按天数清理
+          find /home/runner/work -mindepth 1 -maxdepth 1 -type d -mtime +"${WORKSPACE_RETAIN_DAYS}" 2>/dev/null | while read -r olddir; do
+            echo "Removing workspace dir older than ${WORKSPACE_RETAIN_DAYS} day(s): ${olddir}"
             sudo rm -rf "${olddir}" 2>/dev/null || true
           done
+
+          # 5.2 限制保留目录数量：只保留最新的 N 个 workspace 目录
+          if [ -n "${WORKSPACE_MAX_DIRS}" ]; then
+            echo "Keeping at most ${WORKSPACE_MAX_DIRS} workspace directories:"
+            sudo find /home/runner/work -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null \
+              | sort -nr \
+              | tail -n +$((WORKSPACE_MAX_DIRS + 1)) \
+              | cut -d' ' -f2- \
+              | while read -r olddir; do
+                  echo "Removing excess workspace dir: ${olddir}"
+                  sudo rm -rf "${olddir}" 2>/dev/null || true
+                done
+          fi
+
+          # 5.3 限制 workspace 总大小：超过阈值时，从最旧的目录开始删，直到降到目标之下
+          if [ -n "${WORKSPACE_MAX_TOTAL_MB}" ]; then
+            total_mb=$(sudo du -sm /home/runner/work 2>/dev/null | awk '{print $1}')
+            total_mb=${total_mb:-0}
+            echo "Current /home/runner/work size: ${total_mb} MB (limit: ${WORKSPACE_MAX_TOTAL_MB} MB)"
+
+            if [ "${total_mb}" -gt "${WORKSPACE_MAX_TOTAL_MB}" ]; then
+              echo "Workspace size exceeds limit; removing oldest directories first..."
+              sudo find /home/runner/work -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null \
+                | sort -n \
+                | while read -r entry; do
+                    ts="${entry%% *}"
+                    dir="${entry#* }"
+                    current_mb=$(sudo du -sm /home/runner/work 2>/dev/null | awk '{print $1}')
+                    current_mb=${current_mb:-0}
+                    if [ "${current_mb}" -le "${WORKSPACE_MAX_TOTAL_MB}" ]; then
+                      echo "Reached workspace size limit; stopping."
+                      break
+                    fi
+                    echo "Removing workspace dir to enforce size limit: ${dir}"
+                    sudo rm -rf "${dir}" 2>/dev/null || true
+                  done
+            fi
+          fi
         fi
+
+        echo "=== 6. Clean common cache/temp directories ==="
+        sudo rm -rf /root/.cache/* 2>/dev/null || true
+        sudo rm -rf /home/runner/.cache/* 2>/dev/null || true
+        sudo rm -rf /home/runner/.npm/* 2>/dev/null || true
+        sudo rm -rf /home/runner/.nuget/* 2>/dev/null || true
 
         echo "=== After cleanup: root filesystem usage ==="
         df -hT /
