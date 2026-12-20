@@ -1,0 +1,255 @@
+name: push_to_aliyun
+
+on:
+  workflow_dispatch:
+  #push:
+    #branches: [ main ]
+
+env:
+  ALIYUN_REGISTRY: "${{ secrets.ALIYUN_REGISTRY }}"
+  ALIYUN_NAME_SPACE: "${{ secrets.ALIYUN_NAME_SPACE }}"
+  ALIYUN_REGISTRY_USER: "${{ secrets.ALIYUN_REGISTRY_USER }}"
+  ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
+
+  # 低水位线：剩余空间低于此值时清理
+  DISK_LOW_WATER_MARK_GB: "10"
+  # 根分区使用率超过此值时直接失败，避免磁盘写满后才报错
+  ROOT_DISK_USAGE_GUARD: "90"
+  # 最终判定阈值
+  ROOT_DISK_USAGE_THRESHOLD: "90"
+  ROOT_DISK_USAGE_ACTION: "fail"
+
+jobs:
+  build:
+    name: Pull and Push to Aliyun
+    runs-on: ubuntu-latest
+    steps:
+    - name: Report disk before prep
+      run: |
+        echo "=== Disk before prep ==="
+        df -hT
+        df -i
+
+    # 只删除本次任务完全用不到的预装工具链，可安全释放 20~30G
+    - name: Remove unused preinstalled toolchains
+      run: |
+        set +e
+        sudo rm -rf /usr/share/dotnet 2>/dev/null
+        sudo rm -rf /usr/local/lib/android 2>/dev/null
+        sudo rm -rf /opt/ghc 2>/dev/null
+        sudo rm -rf /usr/local/share/boost 2>/dev/null
+        sudo rm -rf /usr/share/swift 2>/dev/null
+        sudo rm -rf /opt/hostedtoolcache/CodeQL 2>/dev/null
+        sudo apt-get clean 2>/dev/null
+        sudo rm -rf /var/lib/apt/lists/* 2>/dev/null
+        echo "=== Disk after removing toolchains ==="
+        df -hT /
+
+    - name: Guard root disk usage
+      run: |
+        set -e
+        usage=$(df / | awk 'NR==2 {print $5}' | tr -d '%')
+        guard="${ROOT_DISK_USAGE_GUARD}"
+        avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+        echo "Root usage: ${usage}%, available: ${avail_gb}G, guard: ${guard}%"
+
+        if [ "${usage}" -ge "${guard}" ]; then
+          echo "::error::Root filesystem usage is ${usage}%, exceeds guard ${guard}%. Aborting before pulling images."
+          exit 1
+        fi
+
+    - name: Prepare docker workspace
+      run: |
+        set -e
+        # GitHub 托管 runner 每次都是全新机器，这里只做兜底清理
+        docker system prune -af --volumes || true
+        echo "=== Docker root dir ==="
+        docker info --format 'Docker Root Dir: {{.DockerRootDir}} | Storage Driver: {{.Driver}}'
+        echo "=== Docker disk usage ==="
+        docker system df || true
+
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Build and push image Aliyun
+      run: |
+        set -e
+
+        echo "$ALIYUN_REGISTRY_PASSWORD" | docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"
+
+        # ---------- 第 1 轮：检测重名（同名镜像跨 namespace 时给仓库名加前缀） ----------
+        declare -A duplicate_images
+        declare -A temp_map
+
+        while IFS= read -r line || [ -n "$line" ]; do
+            [[ -z "$line" ]] && continue
+            line=$(echo "$line" | xargs)
+            [[ -z "$line" ]] && continue
+
+            # 跳过注释行
+            if echo "$line" | grep -q '^\s*#'; then
+                continue
+            fi
+
+            # 去掉 --platform X / --platform=X，参数在前在后都能处理
+            clean_line=$(echo "$line" | sed -E 's/--platform[= ][^ ]*//g')
+            image=$(echo "$clean_line" | awk '{print $1}')
+            [[ -z "$image" ]] && continue
+
+            image="${image%%@*}"
+            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
+            name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
+            name_space="${name_space}_"
+            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
+
+            if [[ -n "${temp_map[$image_name]}" ]]; then
+                 if [[ "${temp_map[$image_name]}" != "$name_space" ]]; then
+                    echo "duplicate image name detected: $image_name"
+                    duplicate_images[$image_name]="true"
+                 fi
+            else
+                temp_map[$image_name]=$name_space
+            fi
+        done < images.txt
+
+        # ---------- 第 2 轮：pull / tag / push / 清理 ----------
+        pushed_refs=()
+
+        while IFS= read -r line || [ -n "$line" ]; do
+            [[ -z "$line" ]] && continue
+            line=$(echo "$line" | xargs)
+            [[ -z "$line" ]] && continue
+            if echo "$line" | grep -q '^\s*#'; then
+                continue
+            fi
+
+            # --- 解析平台：支持 "--platform X" 与 "--platform=X" ---
+            platform=$(echo "$line" | sed -n 's/.*--platform[= ]\([^ ]*\).*/\1/p' | head -1)
+
+            # --- 解析镜像引用 ---
+            clean_line=$(echo "$line" | sed -E 's/--platform[= ][^ ]*//g')
+            image_ref=$(echo "$clean_line" | awk '{print $1}')
+            if [[ -z "$image_ref" ]]; then
+                image_ref=$(echo "$line" | awk '{print $NF}')
+            fi
+            # 命名用副本：去掉 @sha256:... 以便切出仓库名和 tag（pull/tag/rmi 仍用 image_ref）
+            image="${image_ref%%@*}"
+
+            # --- 空间不足时清理（看的是根分区） ---
+            low_mark="${DISK_LOW_WATER_MARK_GB:-10}"
+            avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+            avail_gb=${avail_gb:-0}
+            if [ "$avail_gb" -lt "$low_mark" ]; then
+                echo "Low disk space on / (${avail_gb}G < ${low_mark}G), pruning..."
+                docker image prune -af || true
+                docker system prune -af --volumes || true
+            fi
+
+            echo "Executing: docker pull $line"
+            if ! docker pull $line; then
+                echo "Error: Failed to pull image from line: $line"
+                exit 1
+            fi
+
+            # --- 计算目标仓库与 tag ---
+            # 仓库 = <namespace前缀><镜像名>      一个镜像一个仓库
+            # tag  = <平台前缀><原 tag>           如 linux_amd64_latest
+            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
+            name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
+            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
+
+            name_space_prefix=""
+            if [[ -n "${duplicate_images[$image_name]}" ]]; then
+                if [[ -n "$name_space" ]]; then
+                    name_space_prefix="${name_space}_"
+                fi
+            fi
+
+            if [[ "$image_name_tag" == *":"* ]]; then
+                image_repo="${image_name_tag%%:*}"
+                image_tag="${image_name_tag##*:}"
+            else
+                image_repo="$image_name_tag"
+                image_tag="latest"
+            fi
+
+            tag_prefix=""
+            if [ -n "$platform" ]; then
+                tag_prefix="${platform//\//_}_"
+            fi
+
+            repo_path="$ALIYUN_NAME_SPACE/${name_space_prefix}${image_repo}"
+            repo_path="${repo_path,,}"          # ACR 要求仓库名小写
+            new_image="$ALIYUN_REGISTRY/${repo_path}:${tag_prefix}${image_tag}"
+
+            echo "Tagging: $image_ref -> $new_image"
+            docker tag "$image_ref" "$new_image"
+
+            # push 平台判定：
+            #   1) 行内显式 --platform -> 以它为准（非本机架构的镜像 inspect 会返回空值）
+            #   2) 否则用本地镜像的真实平台
+            #   3) 两者都拿不到 -> 直接报错，避免把 amd64 内容推成 arm64 的 tag
+            detected=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$new_image" 2>/dev/null || true)
+            if [ "$detected" = "/" ]; then
+                detected=""
+            fi
+
+            if [ -n "$platform" ]; then
+                want=$(echo "$platform" | cut -d/ -f1,2)
+                if [ -n "$detected" ] && [ "$detected" != "$want" ]; then
+                    echo "Error: pulled image is $detected but line requests $platform"
+                    exit 1
+                fi
+                push_platform="$platform"
+            elif [ -n "$detected" ]; then
+                push_platform="$detected"
+            else
+                echo "Error: cannot determine platform for $new_image"
+                exit 1
+            fi
+
+            echo "Pushing: $new_image ($push_platform)"
+            if ! docker image push --platform "$push_platform" "$new_image"; then
+                echo "Error: Failed to push image: $new_image"
+                exit 1
+            fi
+
+            pushed_refs+=("$new_image  [$push_platform]")
+
+            echo "=== Cleanup after push ==="
+            docker rmi "$image_ref" > /dev/null 2>&1 || true
+            docker rmi "$new_image" > /dev/null 2>&1 || true
+            docker image prune -f > /dev/null 2>&1 || true
+
+            df -hT /
+            docker system df || true
+
+        done < images.txt
+
+        echo "=== Pushed refs ==="
+        for ref in "${pushed_refs[@]}"; do
+            echo "  $ref"
+        done
+
+        echo "All images processed successfully."
+
+    - name: Check root disk usage at the end
+      run: |
+        set -e
+        usage=$(df / | awk 'NR==2 {print $5}' | tr -d '%')
+        echo "Root usage: ${usage}% (threshold ${ROOT_DISK_USAGE_THRESHOLD}%, action ${ROOT_DISK_USAGE_ACTION})"
+        if [ "$usage" -ge "$ROOT_DISK_USAGE_THRESHOLD" ]; then
+          if [ "$ROOT_DISK_USAGE_ACTION" = "warn" ]; then
+            echo "::warning::Root filesystem usage is ${usage}%."
+          else
+            echo "::error::Root filesystem usage is ${usage}%, exceeds threshold."
+            exit 1
+          fi
+        fi
+
+    - name: Final disk report
+      run: |
+        echo "=== Final disk report ==="
+        df -hT
+        df -i
+        docker system df || true
