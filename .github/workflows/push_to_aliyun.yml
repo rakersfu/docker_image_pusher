@@ -17,12 +17,13 @@ env:
   ROOT_DISK_USAGE_THRESHOLD: "80"
   ROOT_DISK_USAGE_ACTION: "fail"
 
-  MAXIMIZE_BUILD_SPACE_ENABLED: "true"
-  ROOT_FREE_THRESHOLD_GB: "30"
+  # 强烈建议保持为 false，除非你确认 action 的安全模式适合你们环境
+  MAXIMIZE_BUILD_SPACE_ENABLED: "false"
 
-  WORKSPACE_RETAIN_DAYS: "1"
-  WORKSPACE_MAX_DIRS: "10"
-  WORKSPACE_MAX_TOTAL_MB: "20480"
+  # 如果你们使用手动挂载，请改成真实存在的设备，例如 /dev/sdb1 或 /dev/mapper/data-docker
+  DOCKER_MOUNT_DEVICE: "/dev/mapper/data-docker"
+  DOCKER_MOUNT_POINT: "/var/lib/docker"
+  CONTAINERD_MOUNT_POINT: "/var/lib/containerd"
 
 jobs:
   build:
@@ -41,95 +42,30 @@ jobs:
         lvs 2>/dev/null || true
         mount | grep -E 'docker|containerd|buildvg' || true
 
-    # ---------------------------------------------------------------
-    # 先做根分区保护检查：避免在根分区已经很低时继续跑 maximize-build-space
-    # ---------------------------------------------------------------
-    - name: Guard root disk usage before maximize-build-space
+    - name: Guard root disk usage
       run: |
         set -e
-        threshold_gb="${ROOT_FREE_THRESHOLD_GB}"
-        avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+        threshold="${ROOT_DISK_USAGE_THRESHOLD}"
         usage=$(df / | awk 'NR==2 {print $5}' | tr -d '%')
-        echo "Root usage before maximize-build-space: ${usage}%"
-        echo "Root available space: ${avail_gb}G (threshold ${threshold_gb}G)"
+        echo "Root usage before disk prep: ${usage}%"
 
-        enabled="${MAXIMIZE_BUILD_SPACE_ENABLED}"
-        if [ "$enabled" != "true" ]; then
-          echo "MAXIMIZE_BUILD_SPACE_ENABLED=false, skipping maximize-build-space."
-          exit 0
-        fi
-
-        if [ "$avail_gb" -lt "$threshold_gb" ]; then
-          echo "::error::Root filesystem has only ${avail_gb}G available, below ${threshold_gb}G threshold. Aborting to avoid filling root partition."
+        if [ "$usage" -ge "$threshold" ]; then
+          echo "::error::Root filesystem is already ${usage}%, above ${threshold}% threshold. Refusing to continue."
           exit 1
         fi
 
-    # ---------------------------------------------------------------
-    # 如果需要，先做一次安全的预清理，给 maximize-build-space 留余量
-    # ---------------------------------------------------------------
-    - name: Pre-clean root filesystem safe targets
+    - name: Pre-clean safe root targets
       run: |
         set -e
-        echo "Pre-cleaning safe root filesystem targets..."
-
+        echo "Pre-cleaning safe root targets..."
         sudo rm -rf /home/runner/work/_temp/* 2>/dev/null || true
         sudo rm -rf /tmp/* 2>/dev/null || true
         sudo rm -rf /var/tmp/* 2>/dev/null || true
-
         sudo journalctl --vacuum-size=100M 2>/dev/null || true
-
         if command -v apt-get >/dev/null 2>&1; then
           sudo apt-get clean 2>/dev/null || true
           sudo rm -rf /var/cache/apt/archives/*.deb 2>/dev/null || true
         fi
-        if command -v apk >/dev/null 2>&1; then
-          sudo apk cache clean 2>/dev/null || true
-        fi
-
-        if [ -d /home/runner/work ]; then
-          WORKSPACE_RETAIN_DAYS="${WORKSPACE_RETAIN_DAYS:-1}"
-          WORKSPACE_MAX_DIRS="${WORKSPACE_MAX_DIRS:-10}"
-          WORKSPACE_MAX_TOTAL_MB="${WORKSPACE_MAX_TOTAL_MB:-20480}"
-
-          find /home/runner/work -mindepth 1 -maxdepth 1 -type d -mtime +"${WORKSPACE_RETAIN_DAYS}" 2>/dev/null | while read -r olddir; do
-            echo "Removing old workspace dir: ${olddir}"
-            sudo rm -rf "${olddir}" 2>/dev/null || true
-          done
-
-          if [ -n "${WORKSPACE_MAX_DIRS}" ]; then
-            sudo find /home/runner/work -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null \
-              | sort -nr \
-              | tail -n +$((WORKSPACE_MAX_DIRS + 1)) \
-              | cut -d' ' -f2- \
-              | while read -r olddir; do
-                  echo "Removing excess workspace dir: ${olddir}"
-                  sudo rm -rf "${olddir}" 2>/dev/null || true
-                done
-          fi
-
-          if [ -n "${WORKSPACE_MAX_TOTAL_MB}" ]; then
-            total_mb=$(sudo du -sm /home/runner/work 2>/dev/null | awk '{print $1}')
-            total_mb=${total_mb:-0}
-            echo "Current /home/runner/work size: ${total_mb} MB (limit ${WORKSPACE_MAX_TOTAL_MB} MB)"
-
-            if [ "${total_mb}" -gt "${WORKSPACE_MAX_TOTAL_MB}" ]; then
-              sudo find /home/runner/work -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null \
-                | sort -n \
-                | while read -r entry; do
-                    dir="${entry#* }"
-                    current_mb=$(sudo du -sm /home/runner/work 2>/dev/null | awk '{print $1}')
-                    current_mb=${current_mb:-0}
-                    if [ "${current_mb}" -le "${WORKSPACE_MAX_TOTAL_MB}" ]; then
-                      break
-                    fi
-                    echo "Removing workspace dir to enforce size limit: ${dir}"
-                    sudo rm -rf "${dir}" 2>/dev/null || true
-                  done
-            fi
-          fi
-        fi
-
-        echo "Root usage after pre-cleanup:"
         df -hT /
 
     - name: Maximize build space
@@ -144,16 +80,13 @@ jobs:
         remove-codeql: 'true'
         build-mount-path: '/var/lib/docker'
 
-    # ---------------------------------------------------------------
-    # action 执行后，先诊断：它是否把根分区推得很满？是否留下了大文件？
-    # ---------------------------------------------------------------
     - name: Diagnose post maximize-build-space state
+      if: env.MAXIMIZE_BUILD_SPACE_ENABLED == 'true'
       run: |
         set -e
         echo "=== Root usage after maximize-build-space ==="
         df -hT /
         echo ""
-
         echo "=== LVM and loop artifacts ==="
         ls -lh /pv.img /mnt/tmp-pv.img 2>/dev/null || true
         pvdisplay 2>/dev/null || true
@@ -161,65 +94,47 @@ jobs:
         lvs 2>/dev/null || true
         losetup -a 2>/dev/null || true
         mount | grep -E 'docker|containerd|buildvg' || true
-        echo ""
 
-        echo "=== Top root dir usage ==="
-        du -xh --max-depth=1 / 2>/dev/null | sort -rh | head -n 30 || true
-        echo ""
-
-        echo "=== /mnt detail ==="
-        sudo du -xh --max-depth=2 /mnt 2>/dev/null | sort -rh | head -n 25 || true
-        echo ""
-
-        echo "=== Docker/containerd mount check ==="
-        df -hT /var/lib/docker /var/lib/containerd 2>/dev/null || true
-        docker info 2>/dev/null | grep -E 'Docker Root Dir|Storage Driver' || true
-
-    # ---------------------------------------------------------------
-    # 如果 maximize-build-space 没启用，则这里要补上你们原来的挂载逻辑
-    # ---------------------------------------------------------------
-    - name: Ensure docker and containerd point to expanded storage
+    - name: Mount expanded storage manually
+      if: env.MAXIMIZE_BUILD_SPACE_ENABLED == 'false'
       run: |
         set -e
+        dev="${DOCKER_MOUNT_DEVICE}"
+        mount_point="${DOCKER_MOUNT_POINT}"
+        containerd_point="${CONTAINERD_MOUNT_POINT}"
 
-        echo "=== before redirect ==="
-        df -hT /var/lib/docker /var/lib/containerd || true
-
-        # 如果已经有 buildvg 挂载，就不重复处理
-        if mountpoint -q /var/lib/docker; then
-          echo "/var/lib/docker is already mounted."
-        else
-          echo "No existing /var/lib/docker mount detected. If you are not using maximize-build-space, adjust this step to mount your expanded disk."
+        if [ -z "${dev}" ] || [ ! -b "${dev}" ]; then
+          echo "::error::DOCKER_MOUNT_DEVICE is not set to a valid block device: '${dev}'"
+          echo "Please set DOCKER_MOUNT_DEVICE to your expanded disk, e.g. /dev/sdb1 or /dev/mapper/data-docker"
+          exit 1
         fi
 
-        if mountpoint -q /var/lib/containerd; then
-          echo "/var/lib/containerd is already mounted."
+        if mountpoint -q "${mount_point}"; then
+          echo "${mount_point} is already mounted."
         else
-          echo "No existing /var/lib/containerd mount detected. If you are not using maximize-build-space, adjust this step to bind your expanded storage."
+          echo "Mounting ${dev} to ${mount_point}..."
+          sudo mkdir -p "${mount_point}"
+          sudo mount "${dev}" "${mount_point}"
         fi
 
-        echo "=== after check ==="
-        df -hT /var/lib/docker /var/lib/containerd || true
+        echo "Mounting ${mount_point}/_containerd to ${containerd_point}..."
+        sudo mkdir -p "${mount_point}/_containerd" "${containerd_point}"
+        if ! mountpoint -q "${containerd_point}"; then
+          sudo mount --bind "${mount_point}/_containerd" "${containerd_point}"
+        fi
+
+        sudo systemctl restart docker 2>/dev/null || sudo service docker restart 2>/dev/null || true
+        sleep 3
+
+        echo "=== after manual mount ==="
+        df -hT "${mount_point}" "${containerd_point}"
         docker info --format 'Docker Root Dir: {{.DockerRootDir}} | Storage Driver: {{.Driver}}' || true
 
-    - name: Free up disk space complete
-      run: |
-        echo "Free up disk space complete"
-        echo "=============================================================================="
-        df -hT
-        df -i
-        docker system df || true
-        echo "=============================================================================="
-
-    # ---------------------------------------------------------------
-    # 针对这次日志暴露的问题：如果 maximize-build-space 留下了 loop 文件/LVM，做受控清理
-    # ---------------------------------------------------------------
     - name: Clean maximize-build-space leftovers if safe
       run: |
         set -e
         echo "Checking maximize-build-space leftovers..."
 
-        # 只有当 /var/lib/docker 或 /var/lib/containerd 没有在使用这些挂载时，才允许尝试回收 loop
         in_use=""
         if mountpoint -q /var/lib/docker; then
           in_use="docker"
@@ -228,12 +143,13 @@ jobs:
           in_use="${in_use} containerd"
         fi
 
+        # 只要 /var/lib/docker 或 /var/lib/containerd 还挂载着，就不要动 loop 文件
         if [ -n "${in_use}" ]; then
           echo "Mounts are in use: ${in_use}. Skipping unsafe loop/PV cleanup."
           exit 0
         fi
 
-        echo "No /var/lib/docker or /var/lib/containerd mounts detected. Attempting cleanup of loop artifacts."
+        echo "No docker/containerd mounts detected. Attempting cleanup of loop artifacts."
         sudo umount /var/lib/docker 2>/dev/null || true
         sudo umount /var/lib/containerd 2>/dev/null || true
 
@@ -241,6 +157,8 @@ jobs:
         sudo lvm vgremove -f buildvg 2>/dev/null || true
         sudo lvm pvremove /dev/loop0 2>/dev/null || true
         sudo lvm pvremove /dev/loop1 2>/dev/null || true
+        sudo lvm pvremove /dev/loop2 2>/dev/null || true
+        sudo lvm pvremove /dev/loop3 2>/dev/null || true
 
         sudo losetup -j /pv.img 2>/dev/null || true
         sudo losetup -j /mnt/tmp-pv.img 2>/dev/null || true
@@ -252,9 +170,6 @@ jobs:
         echo "Root usage after leftover cleanup:"
         df -hT /
 
-    # ---------------------------------------------------------------
-    # 最后再检查根分区
-    # ---------------------------------------------------------------
     - name: Check root disk usage after cleanup
       run: |
         set -e
@@ -284,7 +199,6 @@ jobs:
 
         echo "$ALIYUN_REGISTRY_PASSWORD" | docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"
 
-        # 1. 检测重复镜像名
         declare -A duplicate_images
         declare -A temp_map
 
@@ -308,14 +222,9 @@ jobs:
             echo "Processing image: $image"
 
             image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            echo "image_name_tag: $image_name_tag"
-
             name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
-            echo "name_space: $name_space"
             name_space="${name_space}_"
-
             image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
-            echo "image_name: $image_name"
 
             if [[ -n "${temp_map[$image_name]}" ]]; then
                  if [[ "${temp_map[$image_name]}" != "$name_space" ]]; then
@@ -327,7 +236,6 @@ jobs:
             fi
         done < images.txt
 
-        # 2. 执行 Pull, Tag, Push
         while IFS= read -r line || [ -n "$line" ]; do
             [[ -z "$line" ]] && continue
             line=$(echo "$line" | xargs)
@@ -360,14 +268,12 @@ jobs:
             if [[ "$line" == *"--platform"* ]]; then
                 platform=$(echo "$line" | grep -oP '(?<=--platform )\S+')
             fi
-            echo "Detected platform: $platform"
 
             if [ -z "$platform" ]; then
                 platform_prefix=""
             else
                 platform_prefix="${platform//\//_}_"
             fi
-            echo "platform_prefix is $platform_prefix"
 
             clean_line=$(echo "$line" | sed 's/--platform [^ ]*//g')
             image=$(echo "$clean_line" | awk '{print $1}')
@@ -376,9 +282,7 @@ jobs:
             fi
 
             image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-
             name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
-
             image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
 
             name_space_prefix=""
@@ -389,14 +293,11 @@ jobs:
             fi
 
             image_name_tag="${image_name_tag%%@*}"
-
             new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$name_space_prefix$image_name_tag"
 
             echo "Tagging: $image -> $new_image"
             docker tag "$image" "$new_image"
 
-            # Push only the pulled platform's image manifest. Some registries
-            # reject OCI index attestations containing application/vnd.oci.empty.v1+json.
             push_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$new_image")
             echo "Pushing: $new_image ($push_platform)"
             if ! docker image push --platform "$push_platform" "$new_image"; then
@@ -404,20 +305,9 @@ jobs:
                 exit 1
             fi
 
-            echo "开始清理磁盘空间"
-            echo "=============================================================================="
-            df -hT
-            echo "=============================================================================="
-
             docker rmi "$image" > /dev/null 2>&1 || true
             docker rmi "$new_image" > /dev/null 2>&1 || true
             docker image prune -f > /dev/null 2>&1 || true
-
-            echo "磁盘空间清理完毕"
-            echo "=============================================================================="
-            df -hT
-            docker system df || true
-            echo "=============================================================================="
 
         done < images.txt
 
