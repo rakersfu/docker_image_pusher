@@ -1,0 +1,227 @@
+name: push_to_aliyun_B
+
+on:
+  workflow_dispatch:
+  #push:
+    #branches: [ main ]
+
+permissions:
+  contents: read
+
+env:
+  ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+  ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+  ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
+  ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+
+  # 复制模式：
+  #   auto      —— 先整体复制 manifest index（保留全部平台）；被仓库拒绝时，自动退化为「只复制真实平台」
+  #   index     —— 只做整体 index 复制，最快，不剔除 attestation
+  #   platforms —— 逐平台复制并重建 index，剔除 unknown/attestation 条目（磁盘占用依旧接近 0）
+  COPY_MODE: "auto"
+
+  # 起始根分区使用率保护（方案 B 其实几乎不用盘，留着是为了防止别的脏东西混进来）
+  ROOT_DISK_USAGE_GUARD: "90"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Guard root disk usage
+        run: |
+          set -e
+          used=$(df --output=pcent / | tail -1 | tr -dc '0-9')
+          echo "Root usage: ${used}% (guard: ${ROOT_DISK_USAGE_GUARD}%)"
+          if [ "$used" -ge "$ROOT_DISK_USAGE_GUARD" ]; then
+            echo "::error::Root partition already at ${used}%, aborting."
+            exit 1
+          fi
+
+      - name: Build and push image Aliyun
+        env:
+          COPY_MODE: ${{ env.COPY_MODE }}
+        run: |
+          set -euo pipefail
+
+          command -v jq >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq jq; }
+          docker buildx version
+
+          echo "$ALIYUN_REGISTRY_PASSWORD" | docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY"
+
+          DST_ROOT="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE"
+          MODE="${COPY_MODE:-auto}"
+
+          # ---------- 工具函数 ----------
+          # 源是否是多平台 index（有 manifests 数组）
+          is_index() {
+            docker buildx imagetools inspect --raw "$1" 2>/dev/null | jq -e 'has("manifests")' >/dev/null 2>&1
+          }
+
+          # 列出 index 里真实平台的 "platform<TAB>digest"，剔除 unknown / attestation
+          platform_digests() {
+            docker buildx imagetools inspect --raw "$1" 2>/dev/null | jq -r '
+              .manifests[]?
+              | select(.platform != null and .platform.os != "unknown")
+              | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+              | [ ( .platform.os + "/" + .platform.architecture
+                    + (if .platform.variant then "/" + .platform.variant else "" end) ),
+                  .digest ]
+              | @tsv'
+          }
+
+          # 整体 index 复制（一步到位，全平台 + attestation 都原样带走）
+          copy_whole_index() {
+            docker buildx imagetools create -t "$2" "$1"
+          }
+
+          # 逐平台复制并重建 index；$3 非空时只复制该平台
+          copy_real_platforms() {
+            local src="$1" dst="$2" want="${3:-}" plat dig first=1 count=0
+            while IFS=$'\t' read -r plat dig; do
+              if [ -z "${dig:-}" ]; then continue; fi
+              if [ -n "$want" ]; then
+                if [ "$plat" != "$want" ] && [ "${plat#"$want"/}" = "$plat" ]; then
+                  continue
+                fi
+              fi
+              if [ "$first" -eq 1 ]; then
+                docker buildx imagetools create -t "$dst" "$src@$dig"
+                first=0
+              else
+                docker buildx imagetools create --append -t "$dst" "$src@$dig"
+              fi
+              count=$((count + 1))
+            done < <(platform_digests "$src")
+            [ "$count" -gt 0 ]
+          }
+
+          # ---------- 第 1 轮：检测重名（逻辑与方案 A 完全一致）----------
+          declare -A duplicate_images
+          declare -A temp_map
+
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -z "$line" ] && continue
+            line=$(echo "$line" | xargs)
+            [ -z "$line" ] && continue
+            echo "$line" | grep -q '^\s*#' && continue
+
+            clean_line=$(echo "$line" | sed 's/--platform [^ ]*//g')
+            image=$(echo "$clean_line" | awk '{print $1}')
+            [ -z "$image" ] && continue
+
+            image="${image%%@*}"
+            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
+            name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
+            name_space="${name_space}_"
+            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
+
+            if [ -n "${temp_map[$image_name]:-}" ]; then
+              if [ "${temp_map[$image_name]}" != "$name_space" ]; then
+                echo "duplicate image name detected: $image_name"
+                duplicate_images[$image_name]="true"
+              fi
+            else
+              temp_map[$image_name]=$name_space
+            fi
+          done < images.txt
+
+          # ---------- 第 2 轮：registry -> registry 直接复制 ----------
+          total=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -z "$line" ] && continue
+            line=$(echo "$line" | xargs)
+            [ -z "$line" ] && continue
+            echo "$line" | grep -q '^\s*#' && continue
+
+            platform=""
+            if [ "${line#*--platform}" != "$line" ]; then
+              platform=$(echo "$line" | grep -oP '(?<=--platform )\S+' | head -1)
+            fi
+
+            if [ -z "$platform" ]; then
+              platform_prefix=""
+            else
+              platform_prefix="${platform//\//_}_"
+            fi
+
+            clean_line=$(echo "$line" | sed 's/--platform [^ ]*//g')
+            image=$(echo "$clean_line" | awk '{print $1}')
+            [ -z "$image" ] && image=$(echo "$line" | awk '{print $NF}')
+
+            image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
+            name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
+            image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
+
+            name_space_prefix=""
+            if [ -n "${duplicate_images[$image_name]:-}" ] && [ -n "$name_space" ]; then
+              name_space_prefix="${name_space}_"
+            fi
+
+            image_name_tag="${image_name_tag%%@*}"
+            new_image="$DST_ROOT/${platform_prefix}${name_space_prefix}${image_name_tag}"
+
+            echo "------------------------------------------------------------"
+            echo "Source : $image"
+            echo "Target : $new_image"
+            echo "Mode   : $MODE${platform:+ | platform filter: $platform}"
+
+            # 源 manifest 必须先读得到，否则给出明确错误
+            if ! docker buildx imagetools inspect --raw "$image" >/dev/null 2>&1; then
+              echo "::error::Cannot read source manifest: $image"
+              exit 1
+            fi
+
+            if ! is_index "$image"; then
+              echo "Single-platform source -> direct manifest copy"
+              docker buildx imagetools create -t "$new_image" "$image"
+            elif [ -n "$platform" ]; then
+              echo "Multi-arch source -> copy only $platform"
+              if ! copy_real_platforms "$image" "$new_image" "$platform"; then
+                echo "::error::Platform '$platform' not found in $image"
+                exit 1
+              fi
+            else
+              case "$MODE" in
+                index)
+                  copy_whole_index "$image" "$new_image"
+                  ;;
+                platforms)
+                  if ! copy_real_platforms "$image" "$new_image"; then
+                    echo "::error::No copyable platform found in $image"
+                    exit 1
+                  fi
+                  ;;
+                *)
+                  if ! copy_whole_index "$image" "$new_image"; then
+                    echo "Whole-index copy rejected, retrying with real platforms only..."
+                    if ! copy_real_platforms "$image" "$new_image"; then
+                      echo "::error::Failed to copy $image"
+                      exit 1
+                    fi
+                  fi
+                  ;;
+              esac
+            fi
+
+            echo "=== Result manifest of $new_image ==="
+            docker buildx imagetools inspect "$new_image" | sed -n '1,40p'
+
+            total=$((total + 1))
+            df -hT / | tail -1
+          done < images.txt
+
+          echo "All images processed successfully. ($total lines)"
+
+      - name: Final disk report
+        if: always()
+        run: |
+          echo "=== Final disk report ==="
+          df -hT /
+          echo
+          echo "=== Docker local storage (should stay empty) ==="
+          docker system df || true
